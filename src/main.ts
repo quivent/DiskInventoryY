@@ -26,9 +26,11 @@ interface TopologyNode {
 interface ScanResult {
   root: TopologyNode;
   total_size: number;
-  files_found: number;
-  dirs_scanned: number;
-  elapsed_ms: number;
+  total_files: number;
+  total_dirs: number;
+  scan_time_secs: number;
+  errors: number;
+  throughput_gbps: number;
 }
 
 interface EntryState {
@@ -984,7 +986,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 // ============================================================================
-// Scanning - Parallel Hierarchical with Threshold
+// Scanning - Streaming Progressive Display
 // ============================================================================
 
 async function cancelScan() {
@@ -1006,7 +1008,27 @@ async function rescanDisk() {
 // Directories to skip
 const SKIP_DIRS = new Set(['.Spotlight-V100', '.fseventsd', '.Trashes', '.vol', '.DocumentRevisions-V100']);
 
-// Main scan function - uses parallel hierarchical scan_topology
+// Map to track streaming entry states by name
+let streamingEntryMap: Map<string, EntryState> = new Map();
+
+// Streaming dir-scanned event payload type
+interface DirScannedPayload {
+  name: string;
+  size: number;
+  files: number;
+  dirs: number;
+  children: Array<{
+    name: string;
+    size: number;
+    is_dir: boolean;
+    file_count: number;
+  }>;
+  progress: number;
+  total_bytes: number;
+  throughput_gbps: number;
+}
+
+// Main scan function - streams blocks during scan with progressive size updates
 async function scanDirectory(path: string) {
   currentPath = path;
   isScanning = true;
@@ -1025,30 +1047,63 @@ async function scanDirectory(path: string) {
   if (scanBtn) scanBtn.disabled = true;
   if (cancelBtn) cancelBtn.disabled = false;
   if (pathDisplay) pathDisplay.textContent = path;
-  if (output) output.textContent = "Starting parallel hierarchical scan...";
+  if (output) output.textContent = "Scanning disk...";
 
   // Reset state
   entryStates = [];
   entryMap.clear();
   gpuBlocks = [];
   animatedBlocks = [];
+  streamingEntryMap.clear();
   progressState = { dirs: 0, files: 0, bytes: 0, currentPath: "" };
 
   showProgress();
-  updateGpuBlocks();
+
+  // Start animation loop
+  if (useCanvas2D) {
+    requestAnimationFrame(renderCanvas2D);
+  }
 
   try {
-    console.log(`Starting parallel hierarchical scan of ${path} with ${CONFIG.COVERAGE_PCT}% coverage target`);
+    console.log(`Starting streaming scan of ${path}`);
 
-    // Use scan_topology for parallel hierarchical scanning
-    const result = await invoke<ScanResult>("scan_topology", {
-      path,
-      coveragePct: CONFIG.COVERAGE_PCT
+    // PHASE 1: Get immediate directory listing to show placeholders
+    const immediateEntries = await invoke<ScanEntry[]>("list_dir", { path });
+    console.log(`Got ${immediateEntries.length} immediate entries`);
+
+    // Filter and create initial entry states with 'pending' status
+    const filtered = immediateEntries.filter(e => !SKIP_DIRS.has(e.name));
+
+    entryStates = filtered.map(entry => {
+      const state: EntryState = {
+        entry: {
+          path: entry.path,
+          name: entry.name,
+          size: entry.is_directory ? 1 : entry.size,  // Placeholder size for dirs
+          is_directory: entry.is_directory,
+          is_symlink: entry.is_symlink,
+          child_count: entry.child_count,
+        },
+        scanState: entry.is_directory ? 'pending' as const : 'complete' as const,
+        depth: 0,
+      };
+      // Track by name for streaming updates
+      streamingEntryMap.set(entry.name, state);
+      return state;
     });
 
-    console.log(`Scan complete: ${result.total_size} bytes, ${result.dirs_scanned} dirs, ${result.files_found} files, ${result.elapsed_ms}ms`);
+    // Show initial blocks immediately
+    updateGpuBlocks();
+    updateStatsDisplay();
 
-    // Convert topology tree to EntryStates with N levels of nesting
+    // PHASE 2: Use streaming scan - blocks update as each directory completes
+    console.log(`Starting streaming parallel scan`);
+
+    const result = await invoke<ScanResult>("scan_streaming", { path });
+
+    console.log(`Scan complete: ${result.total_size} bytes, ${result.total_dirs} dirs, ${result.total_files} files, ${result.scan_time_secs.toFixed(2)}s`);
+
+    // Convert final topology tree to EntryStates with N levels of nesting
     entryStates = topologyToEntryStates(result.root, path, 0);
 
     // Filter out system directories at root level
@@ -1059,13 +1114,13 @@ async function scanDirectory(path: string) {
 
     // Update final progress state
     progressState = {
-      dirs: result.dirs_scanned,
-      files: result.files_found,
+      dirs: result.total_dirs,
+      files: result.total_files,
       bytes: result.total_size,
       currentPath: path
     };
 
-    // Final display update
+    // Final display update with animation
     updateGpuBlocks();
     updateStatsDisplay();
     updateProgressDisplay();
@@ -1074,8 +1129,8 @@ async function scanDirectory(path: string) {
     const coverage = diskInfo.used > 0 ? (result.total_size / diskInfo.used) : 0;
     const thresholdMet = coverage >= CONFIG.MIN_COVERAGE_THRESHOLD;
 
-    const elapsed = result.elapsed_ms / 1000;
-    const throughput = result.total_size / elapsed / 1e9;
+    const elapsed = result.scan_time_secs;
+    const throughput = result.throughput_gbps;
 
     if (output) {
       output.textContent = `${fmtNumber(entryStates.length)} items │ ${fmt(result.total_size)} │ ${elapsed.toFixed(1)}s │ ${throughput.toFixed(1)} GB/s${thresholdMet ? ' │ ✓ threshold met' : ''}`;
@@ -1107,7 +1162,7 @@ let lastProgressUpdate = 0;
 const PROGRESS_THROTTLE_MS = CONFIG.PROGRESS_UPDATE_INTERVAL_MS;
 
 async function setupProgressListener() {
-  // Listen for scan-progress events
+  // Listen for scan-progress events (stats updates)
   await listen<ProgressPayload>("scan-progress", (event) => {
     const now = performance.now();
     if (now - lastProgressUpdate < PROGRESS_THROTTLE_MS) return;
@@ -1125,6 +1180,59 @@ async function setupProgressListener() {
       updateStatsDisplay();
       if (useCanvas2D) renderCanvas2D();
     });
+  });
+
+  // Listen for dir-scanned events (streaming block updates)
+  await listen<DirScannedPayload>("dir-scanned", (event) => {
+    const { name, size, files, dirs, children, progress, total_bytes, throughput_gbps } = event.payload;
+
+    // Find and update the entry in our current states
+    const existingState = streamingEntryMap.get(name);
+
+    if (existingState) {
+      // Update size with real scanned value
+      existingState.entry.size = size;
+      existingState.entry.child_count = files + dirs;
+      existingState.scanState = 'complete';
+
+      // Add children for nested display
+      if (children && children.length > 0) {
+        existingState.children = children.map(child => ({
+          entry: {
+            path: `${existingState.entry.path}/${child.name}`,
+            name: child.name,
+            size: child.size,
+            is_directory: child.is_dir,
+            is_symlink: false,
+            child_count: child.is_dir ? child.file_count : undefined,
+          },
+          scanState: 'complete' as const,
+          depth: 1,
+        }));
+      }
+
+      // Update progress state
+      progressState = {
+        dirs: dirs,
+        files: files,
+        bytes: total_bytes,
+        currentPath: name,
+      };
+
+      // Recalculate smoothed throughput
+      smoothedThroughput = CONFIG.THROUGHPUT_SMOOTHING * smoothedThroughput +
+                           (1 - CONFIG.THROUGHPUT_SMOOTHING) * throughput_gbps;
+
+      // Trigger visual update - blocks will animate to new positions based on updated sizes
+      requestAnimationFrame(() => {
+        updateGpuBlocks();
+        updateProgressDisplay();
+        updateStatsDisplay();
+        if (useCanvas2D) renderCanvas2D();
+      });
+
+      console.log(`Streamed: ${name} = ${fmt(size)} (${Math.round(progress * 100)}% complete)`);
+    }
   });
 }
 

@@ -247,7 +247,7 @@ async fn scan_topology(app: AppHandle, path: String, coverage_pct: Option<f64>) 
         let scanner = DiskScanner::new(config);
         let progress = scanner.progress();
 
-        // Progress thread
+        // Progress thread - emits both progress stats and interim topology
         let progress_handle = std::thread::spawn(move || {
             while progress.running.load(Ordering::Relaxed) {
                 let snap = progress.snapshot();
@@ -255,6 +255,7 @@ async fn scan_topology(app: AppHandle, path: String, coverage_pct: Option<f64>) 
                     "dirs": snap.dirs_scanned,
                     "files": snap.files_found,
                     "bytes": snap.bytes_found,
+                    "current": snap.current_path,
                     "throughput_gbps": snap.bytes_found as f64 / 1e9
                 }));
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -268,6 +269,147 @@ async fn scan_topology(app: AppHandle, path: String, coverage_pct: Option<f64>) 
     })
     .await
     .map_err(|e| format!("Task join error: {}", e))?;
+
+    Ok(result)
+}
+
+/// Streaming scan - scans level 1 directories sequentially and emits each result as it completes
+#[tauri::command]
+async fn scan_streaming(app: AppHandle, path: String) -> Result<ScanResult, String> {
+    let cancel = get_cancel_flag();
+    cancel.store(false, Ordering::SeqCst);
+
+    let scan_path = PathBuf::from(&path);
+    let app_clone = app.clone();
+
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        // First, get the immediate children
+        let entries: Vec<_> = std::fs::read_dir(&scan_path)
+            .map_err(|e| e.to_string())?
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                !name.starts_with('.')  // Skip hidden dirs for speed
+            })
+            .collect();
+
+        let total_entries = entries.len();
+        let mut completed = 0usize;
+        let mut total_bytes = 0u64;
+        let mut total_files = 0u64;
+        let mut total_dirs = 0u64;
+        let start_time = std::time::Instant::now();
+
+        // Results collection
+        let mut all_children: Vec<TopologyNode> = Vec::new();
+
+        // Scan each top-level entry (sequentially to ensure streaming events)
+        for entry in entries.iter() {
+            let entry_path = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            let is_dir = entry.metadata().map(|m| m.is_dir()).unwrap_or(false);
+
+            if is_dir {
+                // Scan this directory using full scanner
+                let config = ScanConfig {
+                    num_workers: num_cpus::get().min(16),
+                    coverage_pct: Some(95.0),
+                    threshold: None,
+                    max_depth: 0,
+                };
+
+                let scanner = DiskScanner::new(config);
+                let scan_result = scanner.scan(entry_path.clone());
+
+                // Update totals
+                total_bytes += scan_result.total_size;
+                total_files += scan_result.total_files;
+                total_dirs += scan_result.total_dirs;
+
+                let node = TopologyNode {
+                    name: name.clone(),
+                    path: entry_path,
+                    size: scan_result.total_size,
+                    size_human: format_size(scan_result.total_size),
+                    is_dir: true,
+                    children: scan_result.root.children.clone(),
+                    file_count: scan_result.total_files,
+                    dir_count: scan_result.total_dirs,
+                    is_aggregated: false,
+                    aggregated_count: 0,
+                };
+
+                // Store result
+                all_children.push(node.clone());
+
+                // Emit this directory's result immediately
+                completed += 1;
+                let elapsed = start_time.elapsed().as_secs_f64();
+
+                let _ = app_clone.emit("dir-scanned", serde_json::json!({
+                    "name": name,
+                    "size": scan_result.total_size,
+                    "files": scan_result.total_files,
+                    "dirs": scan_result.total_dirs,
+                    "children": node.children.iter().take(20).map(|c| serde_json::json!({
+                        "name": c.name,
+                        "size": c.size,
+                        "is_dir": c.is_dir,
+                        "file_count": c.file_count
+                    })).collect::<Vec<_>>(),
+                    "progress": completed as f64 / total_entries as f64,
+                    "total_bytes": total_bytes,
+                    "throughput_gbps": if elapsed > 0.0 { total_bytes as f64 / elapsed / 1e9 } else { 0.0 }
+                }));
+            } else {
+                // Just a file at root level
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                total_bytes += size;
+                total_files += 1;
+
+                let node = TopologyNode {
+                    name,
+                    path: entry_path,
+                    size,
+                    size_human: format_size(size),
+                    is_dir: false,
+                    children: vec![],
+                    file_count: 1,
+                    dir_count: 0,
+                    is_aggregated: false,
+                    aggregated_count: 0,
+                };
+
+                all_children.push(node);
+                completed += 1;
+            }
+        }
+
+        let elapsed_secs = start_time.elapsed().as_secs_f64();
+
+        Ok::<ScanResult, String>(ScanResult {
+            root: TopologyNode {
+                name: scan_path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "/".to_string()),
+                path: scan_path,
+                size: total_bytes,
+                size_human: format_size(total_bytes),
+                is_dir: true,
+                children: all_children,
+                file_count: total_files,
+                dir_count: total_dirs,
+                is_aggregated: false,
+                aggregated_count: 0,
+            },
+            total_size: total_bytes,
+            total_files,
+            total_dirs,
+            scan_time_secs: elapsed_secs,
+            errors: 0,
+            throughput_gbps: if elapsed_secs > 0.0 { total_bytes as f64 / elapsed_secs / 1e9 } else { 0.0 },
+        })
+    })
+    .await
+    .map_err(|e| format!("Task join error: {}", e))??;
 
     Ok(result)
 }
@@ -292,6 +434,7 @@ pub fn run() {
             cancel_scan,
             scan_dir_with_sizes,
             scan_topology,
+            scan_streaming,
             get_disk_info,
             test_gpu
         ])
