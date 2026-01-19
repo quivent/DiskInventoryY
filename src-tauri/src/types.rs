@@ -24,10 +24,6 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-// Conditional re-export of getattrlistbulk types (macOS only)
-#[cfg(target_os = "macos")]
-pub use getattrlistbulk::{DirEntry as BulkDirEntry, ObjectType};
-
 /// Scan state for a directory entry during progressive scanning.
 ///
 /// Entries transition through states as the scanner processes them:
@@ -211,43 +207,6 @@ impl Ord for ScanEntry {
 impl PartialOrd for ScanEntry {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
-    }
-}
-
-/// Conversion from getattrlistbulk DirEntry to ScanEntry.
-///
-/// This bridges the low-level bulk directory reading API with our
-/// application-level data structures.
-///
-/// # Arguments
-///
-/// * `entry` - The raw directory entry from getattrlistbulk
-/// * `parent_path` - The path of the directory containing this entry
-///
-/// # Notes
-///
-/// - If size is not available (e.g., for directories before recursive scan),
-///   it defaults to 0
-/// - Modified time is passed through as-is (Option)
-/// - Child count is passed through as-is for directories
-#[cfg(target_os = "macos")]
-pub fn scan_entry_from_bulk(entry: &BulkDirEntry, parent_path: &std::path::Path) -> ScanEntry {
-    let path = parent_path.join(&entry.name);
-    let is_directory = entry.is_dir();
-    let is_symlink = entry.is_symlink();
-
-    ScanEntry {
-        path,
-        name: entry.name.clone(),
-        size: entry.size.unwrap_or(0),
-        is_directory,
-        is_symlink,
-        modified_time: entry.modified_time,
-        child_count: if is_directory {
-            entry.entry_count.map(|c| c as u64)
-        } else {
-            None
-        },
     }
 }
 

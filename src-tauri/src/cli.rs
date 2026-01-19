@@ -26,8 +26,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
-#[cfg(target_os = "macos")]
-use getattrlistbulk::{read_dir_with_buffer, ObjectType, RequestedAttributes};
+// Using disk_scanner for high-performance parallel scanning
+use disk_scanner::{DiskScanner, ScanConfig};
 
 // ============================================================================
 // CLI Argument Parsing
@@ -119,6 +119,7 @@ enum Commands {
 // Data Structures
 // ============================================================================
 
+#[allow(dead_code)]
 #[derive(Clone)]
 struct ScanResult {
     path: PathBuf,
@@ -165,6 +166,7 @@ impl ScanResult {
         }
     }
 
+    #[allow(dead_code)]
     fn size_category(&self) -> SizeCategory {
         const GB: u64 = 1024 * 1024 * 1024;
         const MB_100: u64 = 100 * 1024 * 1024;
@@ -207,6 +209,7 @@ impl FileCategory {
         }
     }
 
+    #[allow(dead_code)]
     fn label(&self) -> &'static str {
         match self {
             FileCategory::Directory => "Directories",
@@ -219,6 +222,7 @@ impl FileCategory {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SizeCategory {
     Large,  // >= 1GB
@@ -228,6 +232,7 @@ enum SizeCategory {
     Micro,  // < 1MB
 }
 
+#[allow(dead_code)]
 impl SizeCategory {
     fn label(&self) -> &'static str {
         match self {
@@ -293,6 +298,7 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn parse_size(s: &str) -> Option<u64> {
     let s = s.trim().to_uppercase();
     let (num_str, multiplier) = if s.ends_with("TB") || s.ends_with("T") {
@@ -333,6 +339,7 @@ fn color_size(size: u64, size_str: String) -> colored::ColoredString {
     }
 }
 
+#[allow(dead_code)]
 fn format_time(time: Option<SystemTime>) -> String {
     match time {
         Some(t) => {
@@ -353,87 +360,8 @@ fn get_extension(path: &PathBuf) -> Option<String> {
 // Scanning Functions
 // ============================================================================
 
-#[cfg(target_os = "macos")]
-fn scan_directory(
-    path: &PathBuf,
-    depth: u32,
-    max_depth: u32,
-    file_count: &AtomicU64,
-    dir_count: &AtomicU64,
-    total_size: &AtomicU64,
-    cancelled: &AtomicBool,
-    current_path: &Mutex<String>,
-) -> Vec<ScanResult> {
-    if cancelled.load(Ordering::Relaxed) || depth > max_depth {
-        return vec![];
-    }
-
-    // Update current path for progress display
-    if let Ok(mut cp) = current_path.lock() {
-        *cp = path.display().to_string();
-    }
-
-    let attrs = RequestedAttributes {
-        name: true,
-        size: true,
-        object_type: true,
-        modified_time: true,
-        ..Default::default()
-    };
-
-    let mut results = Vec::new();
-
-    match read_dir_with_buffer(path, attrs, 256 * 1024) {
-        Ok(entries) => {
-            for entry in entries.flatten() {
-                if cancelled.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                let entry_path = path.join(&entry.name);
-                let is_dir = entry.object_type == Some(ObjectType::Directory);
-                let is_symlink = entry.object_type == Some(ObjectType::Symlink);
-                let size = entry.size.unwrap_or(0);
-
-                if is_dir {
-                    dir_count.fetch_add(1, Ordering::Relaxed);
-                } else {
-                    file_count.fetch_add(1, Ordering::Relaxed);
-                }
-                total_size.fetch_add(size, Ordering::Relaxed);
-
-                results.push(ScanResult {
-                    path: entry_path.clone(),
-                    name: entry.name.clone(),
-                    size,
-                    is_directory: is_dir,
-                    modified_time: entry.modified_time,
-                    extension: get_extension(&entry_path),
-                });
-
-                // Recurse into directories (skip symlinks)
-                if is_dir && !is_symlink {
-                    let sub_results = scan_directory(
-                        &entry_path,
-                        depth + 1,
-                        max_depth,
-                        file_count,
-                        dir_count,
-                        total_size,
-                        cancelled,
-                        current_path,
-                    );
-                    results.extend(sub_results);
-                }
-            }
-        }
-        Err(_) => {}
-    }
-
-    results
-}
-
-#[cfg(not(target_os = "macos"))]
+// Single cross-platform scan_directory using fs::read_dir
+// (disk_scanner proved fs::read_dir + parallelism is faster than getattrlistbulk)
 fn scan_directory(
     path: &PathBuf,
     depth: u32,
@@ -561,6 +489,7 @@ fn run_progress_thread(
 // Summary Statistics
 // ============================================================================
 
+#[allow(dead_code)]
 fn print_summary_statistics(results: &[ScanResult]) {
     // File type breakdown
     let mut type_stats: HashMap<FileCategory, (u64, u64)> = HashMap::new();
@@ -696,6 +625,7 @@ fn print_summary_statistics(results: &[ScanResult]) {
 // Treemap Visualization
 // ============================================================================
 
+#[allow(dead_code)]
 fn draw_treemap(items: &[ScanResult], total_size: u64, width: usize, height: usize) {
     if items.is_empty() {
         return;
@@ -1198,13 +1128,170 @@ fn do_quick_scan(path: &PathBuf, cancelled: &AtomicBool) -> u64 {
 // Command Handlers
 // ============================================================================
 
+/// State for a grid item during progressive scanning
+#[derive(Clone)]
+struct GridItem {
+    name: String,
+    path: PathBuf,
+    is_directory: bool,
+    size: Option<u64>,  // None = still scanning
+    file_count: u64,
+    dir_count: u64,
+    scanning: bool,
+}
+
+/// Render the real-time updating grid
+fn render_grid(
+    items: &[GridItem],
+    total_size: u64,
+    elapsed: std::time::Duration,
+    total_files: u64,
+    total_dirs: u64,
+    show_count: usize,
+) {
+    use std::io::Write;
+
+    // Move cursor to start of grid area
+    print!("\x1b[H\x1b[J"); // Clear screen and move to top
+
+    // Header
+    println!();
+    println!(
+        "  {} {}",
+        "╔══════════════════════════════════════════════════════════════╗".cyan(),
+        ""
+    );
+    println!(
+        "  {} {} {}",
+        "║".cyan(),
+        "         DiskInventoryY - Disk Space Analyzer".white().bold(),
+        "              ║".cyan()
+    );
+    println!(
+        "  {} {}",
+        "╚══════════════════════════════════════════════════════════════╝".cyan(),
+        ""
+    );
+    println!();
+
+    // Stats line
+    let throughput = if elapsed.as_secs_f64() > 0.0 {
+        total_size as f64 / elapsed.as_secs_f64() / 1e9
+    } else {
+        0.0
+    };
+
+    println!(
+        "  {} {} files, {} dirs │ {} │ {:.1}s │ {:.1} GB/s",
+        "📊".to_string(),
+        total_files.to_formatted_string(&Locale::en).green(),
+        total_dirs.to_formatted_string(&Locale::en).blue(),
+        format_size(total_size).yellow().bold(),
+        elapsed.as_secs_f64(),
+        throughput
+    );
+    println!();
+
+    // Column headers
+    println!(
+        "  {:<40} {:>12} {:>10} {:>8}",
+        "Name".white().bold(),
+        "Size".white().bold(),
+        "Files".white().bold(),
+        "Status".white().bold()
+    );
+    println!("  {}", "─".repeat(74).dimmed());
+
+    // Sort items by size (completed first, then by size)
+    let mut sorted_items: Vec<_> = items.iter().collect();
+    sorted_items.sort_by(|a, b| {
+        match (a.size, b.size) {
+            (Some(sa), Some(sb)) => sb.cmp(&sa),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => a.name.cmp(&b.name),
+        }
+    });
+
+    // Render items
+    for (_i, item) in sorted_items.iter().take(show_count).enumerate() {
+        let name_display = if item.name.len() > 38 {
+            format!("{}…", &item.name[..37])
+        } else {
+            item.name.clone()
+        };
+
+        let name_colored = if item.is_directory {
+            format!("📁 {}", name_display).blue()
+        } else {
+            format!("   {}", name_display).normal()
+        };
+
+        let size_display = match item.size {
+            Some(s) => format_size(s).yellow(),
+            None => "scanning...".dimmed(),
+        };
+
+        let files_display = if item.size.is_some() {
+            item.file_count.to_formatted_string(&Locale::en).normal()
+        } else {
+            "...".dimmed()
+        };
+
+        let status = if item.scanning {
+            "⏳".to_string()
+        } else if item.size.is_some() {
+            "✓".green().to_string()
+        } else {
+            "⋯".dimmed().to_string()
+        };
+
+        // Size bar
+        let bar_width = 20;
+        let fill = if let Some(s) = item.size {
+            if total_size > 0 {
+                ((s as f64 / total_size as f64) * bar_width as f64) as usize
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let bar = format!(
+            "{}{}",
+            "█".repeat(fill).cyan(),
+            "░".repeat(bar_width - fill).dimmed()
+        );
+
+        println!(
+            "  {:<40} {:>12} {:>10} {}  {}",
+            name_colored,
+            size_display,
+            files_display,
+            status,
+            bar
+        );
+    }
+
+    if sorted_items.len() > show_count {
+        println!(
+            "  {} {} more items...",
+            "".dimmed(),
+            (sorted_items.len() - show_count).to_formatted_string(&Locale::en).dimmed()
+        );
+    }
+
+    println!();
+    let _ = std::io::stdout().flush();
+}
+
 fn run_scan(
     path: PathBuf,
     top: usize,
-    all: bool,
-    min_size: Option<String>,
-    depth: u32,
-    dirs_only: bool,
+    _all: bool,
+    _min_size: Option<String>,
+    _depth: u32,
+    _dirs_only: bool,
     quiet: bool,
 ) {
     // Resolve path
@@ -1223,34 +1310,7 @@ fn run_scan(
         std::process::exit(1);
     }
 
-    // Print header
-    println!();
-    println!(
-        "{}",
-        "\u{2554}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2557}".cyan()
-    );
-    println!(
-        "{}",
-        "\u{2551}           DiskInventoryY - Disk Space Analyzer               \u{2551}".cyan()
-    );
-    println!(
-        "{}",
-        "\u{255a}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{2550}\u{255d}".cyan()
-    );
-    println!();
-    println!(
-        "  {} {}",
-        "Scanning:".white().bold(),
-        path.display().to_string().yellow()
-    );
-    println!();
-
-    // Counters
-    let file_count = Arc::new(AtomicU64::new(0));
-    let dir_count = Arc::new(AtomicU64::new(0));
-    let total_size = Arc::new(AtomicU64::new(0));
     let cancelled = Arc::new(AtomicBool::new(false));
-    let current_path = Arc::new(Mutex::new(String::new()));
 
     // Setup ctrl-c handler
     let cancelled_clone = cancelled.clone();
@@ -1259,140 +1319,300 @@ fn run_scan(
     })
     .ok();
 
-    // Scan
-    let start = Instant::now();
+    // Phase 1: Quick list of top-level items
+    let mut items: Vec<GridItem> = Vec::new();
 
-    // Start progress thread if not quiet
-    if !quiet {
-        run_progress_thread(
-            file_count.clone(),
-            dir_count.clone(),
-            total_size.clone(),
-            current_path.clone(),
-            cancelled.clone(),
-            start,
-        );
+    if let Ok(entries) = std::fs::read_dir(&path) {
+        for entry in entries.flatten() {
+            let entry_path = entry.path();
+            let metadata = entry.metadata().ok();
+            let is_dir = metadata.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let is_symlink = metadata.as_ref().map(|m| m.file_type().is_symlink()).unwrap_or(false);
+
+            // Skip symlinks
+            if is_symlink {
+                continue;
+            }
+
+            let size = if is_dir {
+                None  // Will be calculated
+            } else {
+                Some(metadata.as_ref().map(|m| m.len()).unwrap_or(0))
+            };
+
+            items.push(GridItem {
+                name: entry.file_name().to_string_lossy().to_string(),
+                path: entry_path,
+                is_directory: is_dir,
+                size,
+                file_count: if is_dir { 0 } else { 1 },
+                dir_count: if is_dir { 1 } else { 0 },
+                scanning: false,
+            });
+        }
     }
 
-    let results = scan_directory(
-        &path,
-        0,
-        depth,
-        &file_count,
-        &dir_count,
-        &total_size,
-        &cancelled,
-        &current_path,
-    );
+    // Enter alternate screen for live updates
+    if !quiet {
+        let _ = execute!(stdout(), terminal::EnterAlternateScreen);
+        let _ = terminal::enable_raw_mode();
+    }
 
+    let start = Instant::now();
+    let items = Arc::new(Mutex::new(items));
+    let total_files = Arc::new(AtomicU64::new(0));
+    let total_dirs = Arc::new(AtomicU64::new(0));
+    let total_size = Arc::new(AtomicU64::new(0));
+
+    // Count initial files
+    {
+        let items_lock = items.lock().unwrap();
+        for item in items_lock.iter() {
+            if !item.is_directory {
+                total_files.fetch_add(1, Ordering::Relaxed);
+                if let Some(s) = item.size {
+                    total_size.fetch_add(s, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    // Phase 2: Parallel scan of directories using disk_scanner
+    let items_for_scan = items.clone();
+    let total_files_clone = total_files.clone();
+    let total_dirs_clone = total_dirs.clone();
+    let total_size_clone = total_size.clone();
+    let cancelled_clone = cancelled.clone();
+
+    let scan_handle = std::thread::spawn(move || {
+        let items_snapshot: Vec<_> = {
+            items_for_scan.lock().unwrap().clone()
+        };
+
+        // Scan directories in parallel using rayon
+        use std::sync::mpsc;
+        let (tx, _rx) = mpsc::channel();
+
+        let mut handles = Vec::new();
+
+        for (idx, item) in items_snapshot.iter().enumerate() {
+            if !item.is_directory || cancelled_clone.load(Ordering::Relaxed) {
+                continue;
+            }
+
+            let tx = tx.clone();
+            let item_path = item.path.clone();
+            let items_ref = items_for_scan.clone();
+            let total_files = total_files_clone.clone();
+            let total_dirs = total_dirs_clone.clone();
+            let total_size = total_size_clone.clone();
+
+            // Mark as scanning
+            if let Ok(mut items_lock) = items_ref.lock() {
+                if let Some(item) = items_lock.get_mut(idx) {
+                    item.scanning = true;
+                }
+            }
+
+            let handle = std::thread::spawn(move || {
+                let config = ScanConfig {
+                    num_workers: 4,  // Limit workers per directory
+                    coverage_pct: None,
+                    threshold: None,
+                    max_depth: 0,
+                };
+
+                let scanner = DiskScanner::new(config);
+                let result = scanner.scan(item_path);
+
+                // Update totals
+                total_files.fetch_add(result.total_files, Ordering::Relaxed);
+                total_dirs.fetch_add(result.total_dirs, Ordering::Relaxed);
+                total_size.fetch_add(result.total_size, Ordering::Relaxed);
+
+                // Update item
+                if let Ok(mut items_lock) = items_ref.lock() {
+                    if let Some(item) = items_lock.get_mut(idx) {
+                        item.size = Some(result.total_size);
+                        item.file_count = result.total_files;
+                        item.dir_count = result.total_dirs;
+                        item.scanning = false;
+                    }
+                }
+
+                let _ = tx.send(idx);
+            });
+
+            handles.push(handle);
+        }
+
+        drop(tx);
+
+        // Wait for all scans
+        for handle in handles {
+            let _ = handle.join();
+        }
+    });
+
+    // Phase 3: Render loop - update display while scanning
+    if !quiet {
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+
+            // Check if scan is complete
+            let all_done = {
+                let items_lock = items.lock().unwrap();
+                items_lock.iter().all(|i| i.size.is_some())
+            };
+
+            // Render current state
+            {
+                let items_lock = items.lock().unwrap();
+                render_grid(
+                    &items_lock,
+                    total_size.load(Ordering::Relaxed),
+                    start.elapsed(),
+                    total_files.load(Ordering::Relaxed),
+                    total_dirs.load(Ordering::Relaxed),
+                    top,
+                );
+            }
+
+            if all_done {
+                break;
+            }
+
+            // Check for key press to cancel
+            if event::poll(std::time::Duration::from_millis(100)).unwrap_or(false) {
+                if let Ok(Event::Key(key)) = event::read() {
+                    if key.code == KeyCode::Char('q') || key.code == KeyCode::Esc {
+                        cancelled.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Wait for scan thread
+    let _ = scan_handle.join();
+
+    // Exit alternate screen
+    if !quiet {
+        let _ = terminal::disable_raw_mode();
+        let _ = execute!(stdout(), terminal::LeaveAlternateScreen);
+    }
+
+    // Final render to normal terminal
     let elapsed = start.elapsed();
 
-    // Signal progress thread to stop
-    cancelled.store(true, Ordering::SeqCst);
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    println!();
+    println!(
+        "  {} {}",
+        "╔══════════════════════════════════════════════════════════════╗".cyan(),
+        ""
+    );
+    println!(
+        "  {} {} {}",
+        "║".cyan(),
+        "         DiskInventoryY - Scan Complete".green().bold(),
+        "                   ║".cyan()
+    );
+    println!(
+        "  {} {}",
+        "╚══════════════════════════════════════════════════════════════╝".cyan(),
+        ""
+    );
+    println!();
 
-    // Filter and sort results
-    let min_size_bytes = min_size.as_ref().and_then(|s| parse_size(s)).unwrap_or(0);
-
-    let mut filtered: Vec<_> = results
-        .iter()
-        .filter(|r| r.size >= min_size_bytes)
-        .filter(|r| !dirs_only || r.is_directory)
-        .cloned()
-        .collect();
-
-    filtered.sort_by(|a, b| b.size.cmp(&a.size));
-
-    let display_count = if all {
-        filtered.len()
-    } else {
-        top.min(filtered.len())
-    };
-    let max_size = filtered.first().map(|r| r.size).unwrap_or(1);
-
-    // Print summary
-    println!("{}", "\u{2500}".repeat(66).dimmed());
+    println!(
+        "  {} {}",
+        "Path:".white().bold(),
+        path.display().to_string().yellow()
+    );
     println!(
         "  {} {} files, {} directories",
         "Found:".white().bold(),
-        file_count
-            .load(Ordering::Relaxed)
-            .to_formatted_string(&Locale::en)
-            .green(),
-        dir_count
-            .load(Ordering::Relaxed)
-            .to_formatted_string(&Locale::en)
-            .blue()
+        total_files.load(Ordering::Relaxed).to_formatted_string(&Locale::en).green(),
+        total_dirs.load(Ordering::Relaxed).to_formatted_string(&Locale::en).blue()
     );
     println!(
         "  {} {}",
         "Total:".white().bold(),
-        format_size(total_size.load(Ordering::Relaxed))
-            .yellow()
-            .bold()
+        format_size(total_size.load(Ordering::Relaxed)).yellow().bold()
     );
     println!("  {} {:.2?}", "Time:".white().bold(), elapsed);
-    println!("{}", "\u{2500}".repeat(66).dimmed());
     println!();
 
-    // Draw treemap visualization
-    draw_treemap(&filtered, total_size.load(Ordering::Relaxed), 80, 15);
+    // Final sorted list
+    let items_lock = items.lock().unwrap();
+    let mut final_items: Vec<_> = items_lock.iter().collect();
+    final_items.sort_by(|a, b| {
+        let sa = a.size.unwrap_or(0);
+        let sb = b.size.unwrap_or(0);
+        sb.cmp(&sa)
+    });
 
-    // Print results table
-    if display_count > 0 {
-        println!();
-        println!(
-            "  {} {} (showing top {})",
-            "Largest Items".white().bold(),
-            "".dimmed(),
-            display_count
+    println!(
+        "  {:<40} {:>12} {:>10}",
+        "Name".white().bold(),
+        "Size".white().bold(),
+        "Files".white().bold()
+    );
+    println!("  {}", "─".repeat(66).dimmed());
+
+    let total = total_size.load(Ordering::Relaxed);
+    for item in final_items.iter().take(top) {
+        let name_display = if item.name.len() > 38 {
+            format!("{}…", &item.name[..37])
+        } else {
+            item.name.clone()
+        };
+
+        let name_colored = if item.is_directory {
+            format!("📁 {}", name_display).blue()
+        } else {
+            format!("   {}", name_display).normal()
+        };
+
+        let size = item.size.unwrap_or(0);
+        let pct = if total > 0 { (size as f64 / total as f64) * 100.0 } else { 0.0 };
+
+        // Size bar
+        let bar_width = 20;
+        let fill = if total > 0 {
+            ((size as f64 / total as f64) * bar_width as f64) as usize
+        } else {
+            0
+        };
+        let bar = format!(
+            "{}{}",
+            "█".repeat(fill).cyan(),
+            "░".repeat(bar_width - fill).dimmed()
         );
-        println!();
+
         println!(
-            "  {:>12}  {:20}  {}",
-            "SIZE".dimmed(),
-            "BAR".dimmed(),
-            "NAME".dimmed()
+            "  {:<40} {:>12} {:>10}  {} {:>5.1}%",
+            name_colored,
+            format_size(size).yellow(),
+            item.file_count.to_formatted_string(&Locale::en),
+            bar,
+            pct
         );
-        println!("  {}", "\u{2500}".repeat(62).dimmed());
-
-        for result in filtered.iter().take(display_count) {
-            let size_str = format_size(result.size);
-            let bar = size_bar(result.size, max_size, 20);
-
-            let icon = if result.is_directory {
-                "\u{1f4c1}"
-            } else {
-                "\u{1f4c4}"
-            };
-
-            let colored_size = color_size(result.size, size_str);
-            let cat = result.file_category();
-            let colored_name = cat.color_name(&result.name);
-            let colored_bar = match cat {
-                FileCategory::Directory => bar.blue(),
-                FileCategory::Code => bar.green(),
-                FileCategory::Media => bar.magenta(),
-                FileCategory::Archive => bar.cyan(),
-                _ => bar.normal(),
-            };
-
-            println!(
-                "  {:>12}  {}  {} {}",
-                colored_size, colored_bar, icon, colored_name
-            );
-        }
-
-        println!();
     }
 
-    // Print summary statistics
-    print_summary_statistics(&results);
-
-    if cancelled.load(Ordering::Relaxed) {
-        println!("{}", "  Scan may be incomplete (cancelled)".yellow());
-        println!();
+    if final_items.len() > top {
+        println!(
+            "  {} {} more items",
+            "...".dimmed(),
+            (final_items.len() - top).to_formatted_string(&Locale::en).dimmed()
+        );
     }
+
+    println!();
+    drop(items_lock);
 }
 
 fn run_top(path: PathBuf, count: usize, depth: u32) {

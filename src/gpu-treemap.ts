@@ -313,38 +313,17 @@ export class GpuTreemap {
   }
 }
 
-// Color utilities
-export function sizeToColor(size: number, total: number): [number, number, number, number] {
-  const ratio = total > 0 ? Math.min(size / total, 1.0) : 0;
+// Color utilities - Blue palette based on absolute size
+export function sizeToColor(size: number, _total: number): [number, number, number, number] {
+  const GB = 1024 * 1024 * 1024;
+  const MB = 1024 * 1024;
 
-  // Color stops: blue -> green -> yellow -> orange -> red
-  let r: number, g: number, b: number;
-
-  if (ratio < 0.001) {
-    [r, g, b] = [0.23, 0.51, 0.96]; // Blue
-  } else if (ratio < 0.01) {
-    const t = (ratio - 0.001) / 0.009;
-    [r, g, b] = lerpColor([0.23, 0.51, 0.96], [0.13, 0.77, 0.37], t);
-  } else if (ratio < 0.05) {
-    const t = (ratio - 0.01) / 0.04;
-    [r, g, b] = lerpColor([0.13, 0.77, 0.37], [0.92, 0.70, 0.03], t);
-  } else if (ratio < 0.15) {
-    const t = (ratio - 0.05) / 0.10;
-    [r, g, b] = lerpColor([0.92, 0.70, 0.03], [0.98, 0.45, 0.09], t);
-  } else {
-    const t = Math.min((ratio - 0.15) / 0.85, 1.0);
-    [r, g, b] = lerpColor([0.98, 0.45, 0.09], [0.94, 0.27, 0.27], t);
-  }
-
-  return [r, g, b, 1.0];
-}
-
-function lerpColor(a: number[], b: number[], t: number): [number, number, number] {
-  return [
-    a[0] + (b[0] - a[0]) * t,
-    a[1] + (b[1] - a[1]) * t,
-    a[2] + (b[2] - a[2]) * t,
-  ];
+  // Shades of blue - darker/more saturated for larger sizes
+  if (size >= 10 * GB) return [0.08, 0.20, 0.50, 1.0];      // Deep navy - 10GB+
+  if (size >= GB) return [0.12, 0.32, 0.58, 1.0];           // Dark blue - 1GB+
+  if (size >= 100 * MB) return [0.18, 0.40, 0.65, 1.0];     // Medium blue - 100MB+
+  if (size >= MB) return [0.25, 0.48, 0.70, 1.0];           // Sky blue - 1MB+
+  return [0.35, 0.55, 0.75, 1.0];                           // Muted blue - <1MB
 }
 
 // Squarified treemap layout algorithm
@@ -355,9 +334,19 @@ export function calculateTreemapLayout(
   width: number,
   height: number,
   total: number,
-  depth: number = 0
+  depth: number = 0,
+  debugLabel?: string
 ): TreemapBlock[] {
-  if (items.length === 0 || width <= 0 || height <= 0) return [];
+  if (items.length === 0 || width <= 0 || height <= 0) {
+    if (debugLabel) {
+      console.log(`TREEMAP[${debugLabel}]: Early return - items=${items.length}, w=${width}, h=${height}`);
+    }
+    return [];
+  }
+
+  if (debugLabel) {
+    console.log(`TREEMAP[${debugLabel}]: Starting layout with ${items.length} items, x=${x}, y=${y}, w=${width}, h=${height}, total=${total}`);
+  }
 
   const blocks: TreemapBlock[] = [];
   const sortedItems = [...items].sort((a, b) => b.size - a.size);
@@ -416,6 +405,13 @@ export function calculateTreemapLayout(
       rowSize = 0;
       // Don't increment i - retry this item in new row
     }
+  }
+
+  if (debugLabel) {
+    console.log(`TREEMAP[${debugLabel}]: Final blocks count = ${blocks.length}`);
+    blocks.forEach((b, i) => {
+      console.log(`  TREEMAP block[${i}]: x=${b.x.toFixed(4)}, y=${b.y.toFixed(4)}, w=${b.width.toFixed(4)}, h=${b.height.toFixed(4)}`);
+    });
   }
 
   return blocks;

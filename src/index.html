@@ -8,36 +8,44 @@
   </head>
   <body>
     <div id="app">
-      <header>
-        <h1>Disk Inventory Y</h1>
-        <p class="subtitle">High-Performance Disk Space Analyzer</p>
-      </header>
-      <div id="progress-container" class="progress-container hidden">
-        <div class="progress-header">
-          <span id="progress-label" class="progress-label">Scanning...</span>
-          <span id="progress-percent" class="progress-percent">0%</span>
+      <!-- Progress bar at very top -->
+      <div id="progress-container" class="progress-container-top hidden">
+        <div class="progress-bar-top-bg">
+          <div id="progress-bar" class="progress-bar-top"></div>
         </div>
-        <div class="progress-bar-bg">
-          <div id="progress-bar" class="progress-bar"></div>
+        <div class="progress-info">
+          <span id="progress-percent" class="progress-percent-large">0%</span>
+          <span id="progress-label" class="progress-label">Scanning disk...</span>
+          <span id="progress-detail" class="progress-detail-inline"></span>
         </div>
-        <div id="progress-detail" class="progress-detail">Initializing...</div>
       </div>
+
+      <header>
+        <div class="header-row">
+          <div class="title-section">
+            <h1>DiskInventoryY</h1>
+            <p class="subtitle">High-Performance Disk Space Analyzer</p>
+          </div>
+          <div class="controls">
+            <button id="scan-btn" type="button">Rescan Disk</button>
+            <button id="cancel-btn" type="button">Cancel</button>
+          </div>
+        </div>
+        <div id="stats" class="stats">Starting up...</div>
+      </header>
+
       <main>
-        <div class="controls">
-          <button id="scan-btn" type="button">Select Folder</button>
-          <button id="cancel-btn" type="button">Cancel</button>
-          <button id="gpu-btn" type="button" style="margin-left:auto;background:#6b21a8">🎮 GPU Test</button>
-        </div>
         <div id="current-path" class="current-path"></div>
-        <div id="stats" class="stats"></div>
-        <div class="legend">
-          <span class="legend-item"><span class="legend-dot" style="background:#3b82f6"></span>&lt;1MB</span>
-          <span class="legend-item"><span class="legend-dot" style="background:#22c55e"></span>1MB+</span>
-          <span class="legend-item"><span class="legend-dot" style="background:#eab308"></span>100MB+</span>
-          <span class="legend-item"><span class="legend-dot" style="background:#f97316"></span>1GB+</span>
-          <span class="legend-item"><span class="legend-dot" style="background:#ef4444"></span>10GB+</span>
-        </div>
         <div id="output" class="output"></div>
+
+        <div class="legend">
+          <span class="legend-item"><span class="legend-dot" style="background:#8cc0eb"></span>&lt;1MB</span>
+          <span class="legend-item"><span class="legend-dot" style="background:#4d94d9"></span>1MB+</span>
+          <span class="legend-item"><span class="legend-dot" style="background:#2e73bf"></span>100MB+</span>
+          <span class="legend-item"><span class="legend-dot" style="background:#1a4d99"></span>1GB+</span>
+          <span class="legend-item"><span class="legend-dot" style="background:#0f2e73"></span>10GB+</span>
+        </div>
+
         <canvas id="treemap-canvas" class="treemap-canvas"></canvas>
         <div id="tooltip" class="tooltip"></div>
       </main>

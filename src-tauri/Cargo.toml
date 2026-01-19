@@ -44,9 +44,9 @@ bytemuck = { version = "1", features = ["derive"] }
 pollster = "0.4"
 raw-window-handle = "0.6"
 
-# Local crate for fast directory scanning (macOS getattrlistbulk)
-[target.'cfg(target_os = "macos")'.dependencies]
-getattrlistbulk = "0.1"
+# High-performance parallel disk scanner (rayon work-stealing)
+disk_scanner = { path = "../../disk_scanner_rs" }
+num_cpus = "1.16"
 
 [features]
 default = ["custom-protocol"]
