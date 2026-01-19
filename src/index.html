@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>DiskInventoryY</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header>
+        <h1>Disk Inventory Y</h1>
+        <p class="subtitle">High-Performance Disk Space Analyzer</p>
+      </header>
+      <div id="progress-container" class="progress-container hidden">
+        <div class="progress-header">
+          <span id="progress-label" class="progress-label">Scanning...</span>
+          <span id="progress-percent" class="progress-percent">0%</span>
+        </div>
+        <div class="progress-bar-bg">
+          <div id="progress-bar" class="progress-bar"></div>
+        </div>
+        <div id="progress-detail" class="progress-detail">Initializing...</div>
+      </div>
+      <main>
+        <div class="controls">
+          <button id="scan-btn" type="button">Select Folder</button>
+          <button id="cancel-btn" type="button">Cancel</button>
+          <button id="gpu-btn" type="button" style="margin-left:auto;background:#6b21a8">🎮 GPU Test</button>
+        </div>
+        <div id="current-path" class="current-path"></div>
+        <div id="stats" class="stats"></div>
+        <div class="legend">
+          <span class="legend-item"><span class="legend-dot" style="background:#3b82f6"></span>&lt;1MB</span>
+          <span class="legend-item"><span class="legend-dot" style="background:#22c55e"></span>1MB+</span>
+          <span class="legend-item"><span class="legend-dot" style="background:#eab308"></span>100MB+</span>
+          <span class="legend-item"><span class="legend-dot" style="background:#f97316"></span>1GB+</span>
+          <span class="legend-item"><span class="legend-dot" style="background:#ef4444"></span>10GB+</span>
+        </div>
+        <div id="output" class="output"></div>
+        <canvas id="treemap-canvas" class="treemap-canvas"></canvas>
+        <div id="tooltip" class="tooltip"></div>
+      </main>
+    </div>
+    <script type="module" src="/main.ts"></script>
+  </body>
+</html>
