@@ -15,18 +15,58 @@ interface Entry {
   child_count?: number;
 }
 
+interface TopologyNode {
+  name: string;
+  size: number;
+  is_dir: boolean;
+  file_count: number;
+  children: TopologyNode[];
+}
+
+interface ScanResult {
+  root: TopologyNode;
+  total_size: number;
+  files_found: number;
+  dirs_scanned: number;
+  elapsed_ms: number;
+}
+
 interface EntryState {
   entry: Entry;
   scanState: 'pending' | 'scanning' | 'complete';
   children?: EntryState[];  // Nested children for hierarchical view
+  depth: number;
 }
 
 interface ProgressPayload {
   dirs: number;
   files: number;
   bytes: number;
-  current: string;
+  current?: string;
+  throughput_gbps?: number;
 }
+
+// ============================================================================
+// Configuration
+// ============================================================================
+
+const CONFIG = {
+  // Scan settings
+  MIN_COVERAGE_THRESHOLD: 0.85,  // 85% of disk must be scanned before "complete"
+  MAX_NESTED_DEPTH: 4,           // N layers deep for visualization
+  COVERAGE_PCT: 97.0,            // Target coverage for topology aggregation
+
+  // Visual settings
+  MAX_CHILDREN_PER_LEVEL: 20,    // Max items per hierarchy level
+  MIN_BLOCK_SIZE_PX: 40,         // Minimum block size to show children
+
+  // Performance settings
+  PROGRESS_UPDATE_INTERVAL_MS: 50,
+  ANIMATION_SPEED: 0.12,
+
+  // Smoothing for stable metrics
+  THROUGHPUT_SMOOTHING: 0.9,     // Exponential moving average factor
+};
 
 // ============================================================================
 // State
@@ -37,6 +77,15 @@ let isScanning = false;
 let pathHistory: string[] = [];
 let entryStates: EntryState[] = [];
 let scanStartTime = 0;
+
+// View stack for zoom navigation (no rescan needed)
+interface ViewState {
+  path: string;
+  entries: EntryState[];
+  parentEntry?: EntryState;  // The entry we zoomed into
+}
+let viewStack: ViewState[] = [];
+let rootScanResult: EntryState[] = [];  // Original full scan result
 
 // Disk info (total, used, free)
 let diskInfo = {
@@ -52,6 +101,11 @@ let progressState = {
   bytes: 0,
   currentPath: "",
 };
+
+// Smoothed metrics for stable display
+let smoothedThroughput = 0;
+let lastBytes = 0;
+let lastTime = 0;
 
 // GPU renderer
 let gpu: GpuTreemap | null = null;
@@ -73,13 +127,6 @@ interface NestedBlock {
 }
 let nestedBlocks: NestedBlock[] = [];
 
-// Debug logging (enable via console: window.__DEBUG = true)
-function debugLog(msg: string) {
-  if ((window as any).__DEBUG) {
-    console.log(`[DiskInventoryY] ${msg}`);
-  }
-}
-
 // ============================================================================
 // Formatting Utilities
 // ============================================================================
@@ -95,9 +142,26 @@ function fmtNumber(n: number): string {
   return n.toLocaleString();
 }
 
-function calculateThroughput(bytes: number, startTime: number): number {
-  const elapsedSec = (performance.now() - startTime) / 1000;
-  return elapsedSec > 0 ? bytes / elapsedSec / 1e9 : 0;
+function calculateSmoothedThroughput(currentBytes: number, currentTime: number): number {
+  if (lastTime === 0) {
+    lastBytes = currentBytes;
+    lastTime = currentTime;
+    return 0;
+  }
+
+  const deltaBytes = currentBytes - lastBytes;
+  const deltaTime = (currentTime - lastTime) / 1000; // seconds
+
+  if (deltaTime > 0) {
+    const instantThroughput = deltaBytes / deltaTime / 1e9; // GB/s
+    smoothedThroughput = CONFIG.THROUGHPUT_SMOOTHING * smoothedThroughput +
+                         (1 - CONFIG.THROUGHPUT_SMOOTHING) * instantThroughput;
+  }
+
+  lastBytes = currentBytes;
+  lastTime = currentTime;
+
+  return smoothedThroughput;
 }
 
 // ============================================================================
@@ -108,33 +172,49 @@ function updateStatsDisplay() {
   const stats = document.getElementById("stats");
   if (!stats) return;
 
-  const scannedSize = entryStates.reduce((sum, e) => sum + e.entry.size, 0);
+  // Current view size (what's visible now)
+  const viewSize = entryStates.reduce((sum, e) => sum + e.entry.size, 0);
+  const totalScannedSize = progressState.bytes || viewSize;
   const elapsed = scanStartTime > 0 ? (performance.now() - scanStartTime) / 1000 : 0;
-  const throughput = calculateThroughput(progressState.bytes || scannedSize, scanStartTime);
+  const throughput = calculateSmoothedThroughput(totalScannedSize, performance.now());
 
-  // Disk info - always show
+  // Disk info
   const diskTotal = diskInfo.total > 0 ? fmt(diskInfo.total) : '...';
   const diskUsed = diskInfo.used > 0 ? fmt(diskInfo.used) : '...';
-  const diskFree = diskInfo.free > 0 ? fmt(diskInfo.free) : '...';
   const usedPercent = diskInfo.total > 0 ? Math.round((diskInfo.used / diskInfo.total) * 100) : 0;
 
+  // Coverage calculation
+  const coverage = diskInfo.used > 0 ? (totalScannedSize / diskInfo.used) : 0;
+  const coveragePercent = Math.min(100, Math.round(coverage * 100));
+  const thresholdMet = coverage >= CONFIG.MIN_COVERAGE_THRESHOLD;
+
+  // Check if we're zoomed in
+  const isZoomed = viewStack.length > 0;
+  const itemCount = entryStates.length;
+
   if (isScanning) {
-    // During scan: show disk info + scan progress
-    const scannedPercent = diskInfo.used > 0 ? Math.round((scannedSize / diskInfo.used) * 100) : 0;
     stats.innerHTML = `
       <span class="disk-info">💾 ${diskUsed} / ${diskTotal} (${usedPercent}%)</span>
-      <span class="scan-progress">📊 ${fmt(scannedSize)} scanned (${scannedPercent}%)</span>
+      <span class="scan-progress">📊 ${fmt(totalScannedSize)} (${coveragePercent}%${thresholdMet ? ' ✓' : ''})</span>
       <span><strong>${fmtNumber(progressState.dirs)}</strong> dirs</span>
+      <span><strong>${fmtNumber(progressState.files)}</strong> files</span>
       <span><strong>${elapsed.toFixed(1)}s</strong></span>
       <span class="throughput"><strong>${throughput.toFixed(1)} GB/s</strong></span>
     `;
+  } else if (isZoomed) {
+    // Zoomed view - show current folder context
+    stats.innerHTML = `
+      <span class="disk-info">📂 Viewing: <strong>${currentPath}</strong></span>
+      <span class="size-stat">📁 <strong>${fmt(viewSize)}</strong></span>
+      <span><strong>${fmtNumber(itemCount)}</strong> items</span>
+      <span style="opacity:0.6">Depth: ${viewStack.length}</span>
+    `;
   } else {
-    // After scan: show disk info + scanned total
-    const scannedPercent = diskInfo.used > 0 ? Math.round((scannedSize / diskInfo.used) * 100) : 0;
     stats.innerHTML = `
       <span class="disk-info">💾 ${diskUsed} / ${diskTotal} (${usedPercent}%)</span>
-      <span class="size-stat">📁 <strong>${fmt(scannedSize)}</strong> (${scannedPercent}% of used)</span>
-      <span><strong>${fmtNumber(entryStates.length)}</strong> items</span>
+      <span class="size-stat">📁 <strong>${fmt(totalScannedSize)}</strong> (${coveragePercent}%)</span>
+      <span><strong>${fmtNumber(progressState.dirs)}</strong> dirs</span>
+      <span><strong>${fmtNumber(progressState.files)}</strong> files</span>
       <span><strong>${elapsed.toFixed(1)}s</strong></span>
     `;
   }
@@ -156,15 +236,26 @@ function updateProgressDisplay() {
   const labelEl = document.getElementById("progress-label");
   const detailEl = document.getElementById("progress-detail");
 
-  // Use bytes scanned vs disk used for progress
-  const scannedSize = entryStates.reduce((sum, e) => sum + e.entry.size, 0);
-  const percent = diskInfo.used > 0 ? Math.min(100, (scannedSize / diskInfo.used) * 100) : 0;
+  const scannedSize = progressState.bytes || entryStates.reduce((sum, e) => sum + e.entry.size, 0);
 
-  if (bar) bar.style.width = `${percent}%`;
+  // Progress based on bytes scanned vs disk used (capped at 100%)
+  const percent = diskInfo.used > 0
+    ? Math.min(100, (scannedSize / diskInfo.used) * 100)
+    : 0;
+
+  // Check if threshold met
+  const thresholdMet = (scannedSize / diskInfo.used) >= CONFIG.MIN_COVERAGE_THRESHOLD;
+
+  if (bar) {
+    bar.style.width = `${percent}%`;
+    // Green gradient when threshold met, blue during scanning
+    bar.style.background = thresholdMet
+      ? 'linear-gradient(90deg, #22c55e 0%, #4ade80 50%, #86efac 100%)'
+      : 'linear-gradient(90deg, #2563eb 0%, #4d94d9 50%, #60a5fa 100%)';
+  }
   if (percentEl) percentEl.textContent = `${Math.round(percent)}%`;
-  if (labelEl) labelEl.textContent = `${fmt(scannedSize)} of ${fmt(diskInfo.used)}`;
+  if (labelEl) labelEl.textContent = `${fmt(scannedSize)} scanned`;
   if (detailEl) {
-    // Truncate path for display
     const path = progressState.currentPath;
     const maxLen = 50;
     const display = path.length > maxLen ? "..." + path.slice(-maxLen) : path;
@@ -174,34 +265,94 @@ function updateProgressDisplay() {
 }
 
 // ============================================================================
+// Topology to EntryState Conversion
+// ============================================================================
+
+function topologyToEntryStates(node: TopologyNode, parentPath: string, depth: number): EntryState[] {
+  if (depth > CONFIG.MAX_NESTED_DEPTH) return [];
+
+  const states: EntryState[] = [];
+
+  // Sort children by size descending, take top N
+  const sortedChildren = [...node.children]
+    .sort((a, b) => b.size - a.size)
+    .slice(0, CONFIG.MAX_CHILDREN_PER_LEVEL);
+
+  for (const child of sortedChildren) {
+    const childPath = parentPath === "/" ? `/${child.name}` : `${parentPath}/${child.name}`;
+
+    const state: EntryState = {
+      entry: {
+        path: childPath,
+        name: child.name,
+        size: child.size,
+        is_directory: child.is_dir,
+        is_symlink: false,
+        child_count: child.is_dir ? child.file_count : undefined,
+      },
+      scanState: 'complete',
+      depth,
+    };
+
+    // Recursively add children for directories
+    if (child.is_dir && child.children.length > 0) {
+      state.children = topologyToEntryStates(child, childPath, depth + 1);
+    }
+
+    states.push(state);
+  }
+
+  return states;
+}
+
+// ============================================================================
 // Treemap Rendering
 // ============================================================================
 
 function getScanStateColor(state: EntryState): [number, number, number, number] {
-  const baseColor = sizeToColor(state.entry.size);
+  const baseColor = sizeToColor(state.entry.size, state.depth);
 
   switch (state.scanState) {
     case 'pending':
-      // Dimmed blue (consistent with palette)
       return [0.15, 0.25, 0.40, 0.7];
     case 'scanning':
-      // Brighter blue pulse
       return [0.20, 0.45, 0.75, 1.0];
     case 'complete':
       return baseColor;
   }
 }
 
-function sizeToColor(size: number): [number, number, number, number] {
+function sizeToColor(size: number, depth: number = 0): [number, number, number, number] {
   const GB = 1024 * 1024 * 1024;
   const MB = 1024 * 1024;
 
-  // Shades of blue - darker/more saturated for larger sizes (toned down)
-  if (size >= 10 * GB) return [0.08, 0.20, 0.50, 1.0];      // Deep navy - 10GB+
-  if (size >= GB) return [0.12, 0.32, 0.58, 1.0];           // Dark blue - 1GB+
-  if (size >= 100 * MB) return [0.18, 0.40, 0.65, 1.0];     // Medium blue - 100MB+
-  if (size >= MB) return [0.25, 0.48, 0.70, 1.0];           // Sky blue - 1MB+
-  return [0.35, 0.55, 0.75, 1.0];                           // Muted blue - <1MB
+  // Different color palettes per depth for visual distinction
+  if (depth === 0) {
+    // Root level - blues
+    if (size >= 10 * GB) return [0.08, 0.20, 0.50, 1.0];
+    if (size >= GB) return [0.12, 0.32, 0.58, 1.0];
+    if (size >= 100 * MB) return [0.18, 0.40, 0.65, 1.0];
+    if (size >= MB) return [0.25, 0.48, 0.70, 1.0];
+    return [0.35, 0.55, 0.75, 1.0];
+  } else if (depth === 1) {
+    // First nesting - teals
+    if (size >= GB) return [0.10, 0.45, 0.50, 1.0];
+    if (size >= 100 * MB) return [0.15, 0.52, 0.58, 1.0];
+    if (size >= MB) return [0.22, 0.58, 0.62, 1.0];
+    return [0.30, 0.62, 0.68, 1.0];
+  } else if (depth === 2) {
+    // Second nesting - greens
+    if (size >= GB) return [0.15, 0.50, 0.30, 1.0];
+    if (size >= 100 * MB) return [0.20, 0.55, 0.35, 1.0];
+    if (size >= MB) return [0.28, 0.60, 0.42, 1.0];
+    return [0.35, 0.65, 0.50, 1.0];
+  } else {
+    // Deeper nesting - amber/orange
+    if (size >= GB) return [0.55, 0.40, 0.15, 1.0];
+    if (size >= 100 * MB) return [0.60, 0.48, 0.20, 1.0];
+    if (size >= MB) return [0.65, 0.55, 0.28, 1.0];
+    return [0.70, 0.60, 0.35, 1.0];
+  }
 }
 
 function updateGpuBlocks() {
@@ -209,31 +360,18 @@ function updateGpuBlocks() {
 
   entryMap.clear();
 
-  // Sort: completed items first (by size), then scanning, then pending
-  const sorted = [...entryStates].sort((a, b) => {
-    if (a.scanState === 'complete' && b.scanState !== 'complete') return -1;
-    if (a.scanState !== 'complete' && b.scanState === 'complete') return 1;
-    return b.entry.size - a.entry.size;
-  });
-
-  // Debug: check .cache in sorted array
-  const cacheState = sorted.find(s => s.entry.name === '.cache');
-  if (cacheState) {
-    console.log(`UPDATE: .cache in sorted, children=${cacheState.children?.length}`);
-  }
+  // Sort by size descending
+  const sorted = [...entryStates].sort((a, b) => b.entry.size - a.entry.size);
 
   const items = sorted.map((e, i) => {
     entryMap.set(i, e);
-    // Use minimum size of 1 for pending items so they still appear
     return { size: Math.max(1, e.entry.size), id: i };
   });
 
   const total = items.reduce((sum, i) => sum + i.size, 0);
 
-  // Calculate layout with custom colors based on scan state
   const baseBlocks = calculateTreemapLayout(items, 0, 0, 1, 1, total, 0);
 
-  // Override colors based on scan state
   gpuBlocks = baseBlocks.map(block => {
     const state = entryMap.get(block.id);
     if (state) {
@@ -262,12 +400,11 @@ interface AnimatedBlock {
   currentH: number;
   color: [number, number, number, number];
   id: number;
-  path: string; // Track by path for stable identity across re-sorts
+  path: string;
 }
 
 let animatedBlocks: AnimatedBlock[] = [];
 let lastRenderTime = 0;
-const ANIMATION_SPEED = 0.15; // Lerp factor
 
 function lerp(current: number, target: number, factor: number): number {
   return current + (target - current) * factor;
@@ -277,14 +414,14 @@ function updateAnimatedBlocks() {
   const canvas = canvas2d?.canvas;
   if (!canvas) return;
 
-  // Create or update animated blocks - track by PATH for stable identity
   const newAnimated: AnimatedBlock[] = [];
+  const centerX = canvas.width / 2;
+  const centerY = canvas.height / 2;
 
   for (const block of gpuBlocks) {
     const state = entryMap.get(block.id);
     const path = state?.entry.path || `block-${block.id}`;
 
-    // Find existing block by PATH (not id) - this prevents horizontal sliding on re-sort
     const existing = animatedBlocks.find(ab => ab.path === path);
     const targetX = block.x * canvas.width;
     const targetY = block.y * canvas.height;
@@ -292,8 +429,7 @@ function updateAnimatedBlocks() {
     const targetH = block.height * canvas.height;
 
     if (existing) {
-      // Update existing block with new targets - only size changes, position is stable
-      existing.id = block.id; // Update id for rendering
+      existing.id = block.id;
       existing.targetX = targetX;
       existing.targetY = targetY;
       existing.targetW = targetW;
@@ -301,11 +437,11 @@ function updateAnimatedBlocks() {
       existing.color = block.color;
       newAnimated.push(existing);
     } else {
-      // New block - start at target position with small size (grow in place)
       newAnimated.push({
         targetX, targetY, targetW, targetH,
-        currentX: targetX, currentY: targetY, // Start at correct position
-        currentW: 4, currentH: 4, // Just grow from small
+        currentX: centerX - 2,
+        currentY: centerY - 2,
+        currentW: 4, currentH: 4,
         color: block.color,
         id: block.id,
         path,
@@ -316,7 +452,123 @@ function updateAnimatedBlocks() {
   animatedBlocks = newAnimated;
 }
 
-// Draw a single block with optional nested children
+// Draw nested children recursively
+function drawNestedChildren(
+  ctx: CanvasRenderingContext2D,
+  children: EntryState[],
+  x: number, y: number, w: number, h: number,
+  depth: number,
+  parentName: string,
+  pulsePhase: number
+) {
+  if (depth > CONFIG.MAX_NESTED_DEPTH || children.length === 0) return;
+  if (w < CONFIG.MIN_BLOCK_SIZE_PX || h < CONFIG.MIN_BLOCK_SIZE_PX) return;
+
+  const padding = 3;
+  const headerHeight = (w > 50 && h > 40) ? 22 : 0;
+
+  const childArea = {
+    x: x + padding,
+    y: y + headerHeight + padding,
+    w: w - padding * 2,
+    h: h - headerHeight - padding * 2
+  };
+
+  if (childArea.w < 30 || childArea.h < 30) return;
+
+  // Inset background
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.15)';
+  ctx.fillRect(childArea.x, childArea.y, childArea.w, childArea.h);
+
+  // Calculate treemap layout for children
+  const visibleChildren = children.slice(0, CONFIG.MAX_CHILDREN_PER_LEVEL);
+  const totalSize = visibleChildren.reduce((sum, c) => sum + Math.max(1, c.entry.size), 0);
+
+  const childItems = visibleChildren.map((c, i) => ({
+    size: Math.max(1, c.entry.size),
+    id: i
+  }));
+
+  const childBlocks = calculateTreemapLayout(
+    childItems,
+    0, 0, 1, 1,
+    totalSize,
+    depth
+  );
+
+  for (let i = 0; i < childBlocks.length; i++) {
+    const block = childBlocks[i];
+    const childState = visibleChildren[block.id];
+
+    const cx = childArea.x + block.x * childArea.w;
+    const cy = childArea.y + block.y * childArea.h;
+    const cw = block.width * childArea.w - 2;
+    const ch = block.height * childArea.h - 2;
+
+    if (cw < 4 || ch < 4) continue;
+
+    // Track for tooltip
+    nestedBlocks.push({
+      x: cx + 1, y: cy + 1, w: cw, h: ch,
+      state: childState,
+      parentName
+    });
+
+    // Draw child block
+    const [r, g, b, a] = sizeToColor(childState.entry.size, depth);
+
+    const gradient = ctx.createLinearGradient(cx, cy, cx, cy + ch);
+    gradient.addColorStop(0, `rgba(${Math.round(r*255)}, ${Math.round(g*255)}, ${Math.round(b*255)}, ${a})`);
+    gradient.addColorStop(1, `rgba(${Math.round(r*200)}, ${Math.round(g*200)}, ${Math.round(b*200)}, ${a * 0.9})`);
+    ctx.fillStyle = gradient;
+    ctx.fillRect(cx + 1, cy + 1, cw, ch);
+
+    // Border
+    ctx.strokeStyle = 'rgba(0, 0, 0, 0.4)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(cx + 1, cy + 1, cw, ch);
+
+    // Label if big enough - improved readability
+    if (cw > 40 && ch > 25) {
+      const fontSize = Math.min(14, Math.max(10, Math.floor(Math.min(cw, ch) / 5)));
+      ctx.font = `600 ${fontSize}px system-ui, -apple-system, sans-serif`;
+
+      const icon = childState.entry.is_directory ? '📁' : '📄';
+      let name = childState.entry.name;
+      const maxChars = Math.floor((cw - 10) / (fontSize * 0.55));
+      if (name.length > maxChars) name = name.substring(0, maxChars - 1) + '…';
+
+      // Multi-layer shadow for better readability
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
+      ctx.fillText(`${icon} ${name}`, cx + 5, cy + fontSize + 3);
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+      ctx.fillText(`${icon} ${name}`, cx + 4, cy + fontSize + 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(`${icon} ${name}`, cx + 3, cy + fontSize + 1);
+
+      // Size with better contrast
+      if (ch > 45 && childState.entry.size > 0) {
+        ctx.font = `500 ${fontSize}px system-ui`;
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
+        ctx.fillText(fmt(childState.entry.size), cx + 4, cy + fontSize * 2 + 6);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+        ctx.fillText(fmt(childState.entry.size), cx + 3, cy + fontSize * 2 + 5);
+      }
+    }
+
+    // Recursively draw nested children
+    if (childState.children && childState.children.length > 0 && cw > 60 && ch > 60) {
+      drawNestedChildren(
+        ctx, childState.children,
+        cx + 1, cy + 1, cw, ch,
+        depth + 1,
+        childState.entry.name,
+        pulsePhase
+      );
+    }
+  }
+}
+
 function drawBlock(
   ctx: CanvasRenderingContext2D,
   x: number, y: number, w: number, h: number,
@@ -328,221 +580,74 @@ function drawBlock(
 
   let [r, g, b, a] = state ? getScanStateColor(state) : [0.3, 0.5, 0.8, 1.0];
 
-  // Apply pulse effect for scanning blocks
   if (state?.scanState === 'scanning') {
     a = a * pulsePhase;
   }
 
-  // Make nested blocks lighter for contrast against parent
-  if (depth > 0) {
-    r = Math.min(1, r * 1.3);
-    g = Math.min(1, g * 1.3);
-    b = Math.min(1, b * 1.2);
-  }
-
-  // Block fill with gradient effect
+  // Block fill
   const gradient = ctx.createLinearGradient(x, y, x, y + h);
   gradient.addColorStop(0, `rgba(${Math.round(r*255)}, ${Math.round(g*255)}, ${Math.round(b*255)}, ${a})`);
   gradient.addColorStop(1, `rgba(${Math.round(r*180)}, ${Math.round(g*180)}, ${Math.round(b*180)}, ${a * 0.9})`);
   ctx.fillStyle = gradient;
   ctx.fillRect(x + 1, y + 1, w - 2, h - 2);
 
-  // Check if this block has nested children
-  const hasChildren = state?.children && state.children.length > 0;
-  const headerHeight = (w > 60 && h > 50) ? 28 : 0; // Space for label
-
-  // Draw nested children if this is a directory with children and block is large enough
-  // We need sufficient space for the header (28px if block is big enough) plus child content
-  const minSizeForChildren = 80; // Minimum block size to attempt drawing children
-
-  if (hasChildren && w > minSizeForChildren && h > minSizeForChildren && depth < 3) {
-    const children = state!.children!;
+  // Draw nested children
+  if (state?.children && state.children.length > 0 && w > 60 && h > 60) {
+    const headerHeight = (w > 60 && h > 50) ? 28 : 0;
     const padding = 4;
-    const childArea = {
-      x: x + padding,
-      y: y + headerHeight + padding,
-      w: w - padding * 2,
-      h: h - headerHeight - padding * 2
-    };
 
-    // Only draw children if we have meaningful space
-    if (childArea.w > 40 && childArea.h > 40) {
-      // Draw a subtle inset background for the child area
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.15)';
-      ctx.fillRect(childArea.x, childArea.y, childArea.w, childArea.h);
-
-      // Use squarified treemap layout for children - sized by actual disk usage
-      const childCount = Math.min(children.length, 25); // Limit for performance
-      const visibleChildren = children.slice(0, childCount);
-
-      // Calculate total size for treemap proportions
-      const totalChildSize = visibleChildren.reduce((sum, c) => sum + Math.max(1, c.entry.size), 0);
-
-      // Create items for treemap calculation (normalized coordinates 0-1)
-      const childItems = visibleChildren.map((c, i) => ({
-        size: Math.max(1, c.entry.size), // Minimum size of 1 for visibility
-        id: i
-      }));
-
-      // Calculate treemap layout in normalized coordinates (0-1)
-      const childBlocks = calculateTreemapLayout(
-        childItems,
-        0, 0, 1, 1, // Normalized coordinates
-        totalChildSize,
-        depth + 1
-      );
-
-      // Depth-based color palettes for better visual distinction
-      const depthColors: [number, number, number][] = depth === 0
-        ? [ // First level children - lighter blues/teals
-            [0.35, 0.60, 0.85], [0.30, 0.55, 0.80], [0.40, 0.65, 0.88],
-            [0.28, 0.52, 0.78], [0.38, 0.62, 0.82], [0.33, 0.58, 0.84]
-          ]
-        : [ // Second level children - greens/yellows for contrast
-            [0.40, 0.70, 0.50], [0.45, 0.72, 0.45], [0.50, 0.75, 0.52],
-            [0.42, 0.68, 0.48], [0.48, 0.73, 0.50], [0.44, 0.70, 0.46]
-          ];
-
-      for (let i = 0; i < childBlocks.length; i++) {
-        const block = childBlocks[i];
-        const childState = visibleChildren[block.id];
-
-        // Convert normalized coordinates to pixel coordinates within child area
-        const cx = childArea.x + block.x * childArea.w;
-        const cy = childArea.y + block.y * childArea.h;
-        const cw = block.width * childArea.w - 2; // 2px gap between blocks
-        const ch = block.height * childArea.h - 2;
-
-        if (cw < 4 || ch < 4) continue; // Skip if too small
-
-        // Track nested block for tooltip
-        nestedBlocks.push({
-          x: cx + 1,
-          y: cy + 1,
-          w: cw,
-          h: ch,
-          state: childState,
-          parentName: state?.entry.name || ''
-        });
-
-        // Color based on size within this level (larger = darker/more saturated)
-        const sizeRatio = childState.entry.size / totalChildSize;
-        const colorIdx = Math.min(depthColors.length - 1, Math.floor(sizeRatio * 10));
-        const baseColor = depthColors[colorIdx % depthColors.length];
-
-        // Adjust brightness based on relative size (larger items slightly darker)
-        const brightness = 1.0 - (sizeRatio * 0.3);
-        const [cr, cg, cb] = baseColor.map(c => Math.min(1, c * brightness));
-
-        // Draw child block with gradient
-        const childGradient = ctx.createLinearGradient(cx, cy, cx, cy + ch);
-        childGradient.addColorStop(0, `rgba(${Math.round(cr*255)}, ${Math.round(cg*255)}, ${Math.round(cb*255)}, 1.0)`);
-        childGradient.addColorStop(1, `rgba(${Math.round(cr*200)}, ${Math.round(cg*200)}, ${Math.round(cb*200)}, 0.95)`);
-        ctx.fillStyle = childGradient;
-        ctx.fillRect(cx + 1, cy + 1, cw, ch);
-
-        // Draw child border
-        ctx.strokeStyle = 'rgba(0, 0, 0, 0.5)';
-        ctx.lineWidth = 1;
-        ctx.strokeRect(cx + 1, cy + 1, cw, ch);
-
-        // Draw child label - name + size
-        if (childState && cw > 50 && ch > 30) {
-          const entry = childState.entry;
-
-          // Calculate font size based on cell size
-          const fontSize = Math.min(14, Math.max(10, Math.floor(Math.min(cw, ch) / 7)));
-
-          // Name with icon
-          ctx.font = `bold ${fontSize}px system-ui`;
-          const icon = entry.is_directory ? '📁' : '📄';
-          let name = entry.name;
-          const maxChars = Math.floor((cw - 10) / (fontSize * 0.55));
-          if (name.length > maxChars) {
-            name = name.substring(0, maxChars - 1) + '…';
-          }
-
-          // Draw text with shadow for readability
-          ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
-          ctx.fillText(`${icon} ${name}`, cx + 5, cy + fontSize + 4);
-          ctx.fillStyle = '#fff';
-          ctx.fillText(`${icon} ${name}`, cx + 4, cy + fontSize + 3);
-
-          // Show size if there's room
-          if (ch > 50 && entry.size > 0) {
-            ctx.font = `${fontSize - 1}px system-ui`;
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
-            ctx.fillText(fmt(entry.size), cx + 4, cy + fontSize * 2 + 6);
-          }
-        } else if (childState && cw > 25 && ch > 18) {
-          // Minimal label for small cells - just truncated name
-          const fontSize = Math.max(8, Math.floor(Math.min(cw, ch) / 4));
-          ctx.font = `bold ${fontSize}px system-ui`;
-          ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-          const name = childState.entry.name.substring(0, Math.floor(cw / 6));
-          ctx.fillText(name, cx + 3, cy + fontSize + 2);
-          ctx.fillStyle = '#fff';
-          ctx.fillText(name, cx + 2, cy + fontSize + 1);
-        }
-      }
-    }
+    drawNestedChildren(
+      ctx, state.children,
+      x + padding, y + headerHeight + padding,
+      w - padding * 2, h - headerHeight - padding * 2,
+      1,
+      state.entry.name,
+      pulsePhase
+    );
   }
 
   // Border
-  ctx.strokeStyle = depth === 0 ? "rgba(0, 0, 0, 0.8)" : "rgba(0, 0, 0, 0.5)";
-  ctx.lineWidth = depth === 0 ? 1.5 : 1;
+  ctx.strokeStyle = "rgba(0, 0, 0, 0.8)";
+  ctx.lineWidth = 1.5;
   ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
 
-  // Draw label for top-level blocks
-  if (depth === 0 && state && w > 60 && h > 40) {
+  // Label - improved readability with multi-layer shadow
+  if (state && w > 60 && h > 40) {
     const entry = state.entry;
-    const padding = 6;
-    const nameFontSize = Math.min(18, Math.max(12, Math.floor(Math.min(w, h) / 6)));
+    const padding = 8;
+    const nameFontSize = Math.min(20, Math.max(13, Math.floor(Math.min(w, h) / 5)));
 
     ctx.textBaseline = 'top';
-    ctx.font = `600 ${nameFontSize}px system-ui, -apple-system, sans-serif`;
+    ctx.font = `700 ${nameFontSize}px system-ui, -apple-system, sans-serif`;
 
     const typeIcon = entry.is_directory ? '📁' : '📄';
     let displayName = entry.name;
-    const maxTextWidth = w - padding * 2;
+    const maxTextWidth = w - padding * 2 - 10;
 
-    // Truncate name to fit
     let nameWidth = ctx.measureText(typeIcon + ' ' + displayName).width;
     while (nameWidth > maxTextWidth && displayName.length > 3) {
       displayName = displayName.slice(0, -4) + '…';
       nameWidth = ctx.measureText(typeIcon + ' ' + displayName).width;
     }
 
-    // Draw with shadow
+    // Multi-layer shadow for crisp text on any background
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.9)';
+    ctx.fillText(`${typeIcon} ${displayName}`, x + padding + 2, y + padding + 2);
     ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
     ctx.fillText(`${typeIcon} ${displayName}`, x + padding + 1, y + padding + 1);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+    ctx.fillStyle = '#ffffff';
     ctx.fillText(`${typeIcon} ${displayName}`, x + padding, y + padding);
 
-    // Size text
+    // Size text with shadow
     if (w > 80) {
       const sizeText = fmt(entry.size);
-      ctx.font = `500 ${Math.max(10, nameFontSize - 3)}px system-ui`;
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.7)';
-      ctx.fillText(sizeText, x + padding, y + padding + nameFontSize + 2);
+      const sizeFontSize = Math.max(12, nameFontSize - 2);
+      ctx.font = `600 ${sizeFontSize}px system-ui`;
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
+      ctx.fillText(sizeText, x + padding + 1, y + padding + nameFontSize + 5);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+      ctx.fillText(sizeText, x + padding, y + padding + nameFontSize + 4);
     }
-  } else if (depth > 0 && state && w > 35 && h > 25) {
-    // Smaller label for nested blocks
-    const entry = state.entry;
-    const fontSize = Math.min(11, Math.max(8, Math.floor(Math.min(w, h) / 5)));
-    ctx.font = `500 ${fontSize}px system-ui`;
-    ctx.textBaseline = 'top';
-
-    let displayName = entry.name;
-    const maxWidth = w - 6;
-    while (ctx.measureText(displayName).width > maxWidth && displayName.length > 2) {
-      displayName = displayName.slice(0, -2) + '…';
-    }
-
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-    ctx.fillText(displayName, x + 4, y + 3);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
-    ctx.fillText(displayName, x + 3, y + 2);
   }
 }
 
@@ -552,13 +657,11 @@ function renderCanvas2D() {
   const canvas = canvas2d.canvas;
   const ctx = canvas2d;
   const now = performance.now();
-  const dt = Math.min((now - lastRenderTime) / 16.67, 2); // Normalize to 60fps
+  const dt = Math.min((now - lastRenderTime) / 16.67, 2);
   lastRenderTime = now;
 
-  // Clear nested blocks for this frame
   nestedBlocks = [];
 
-  // Clear
   ctx.fillStyle = "#0d0d14";
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
@@ -566,26 +669,17 @@ function renderCanvas2D() {
 
   const pulsePhase = Math.sin(now / 400) * 0.3 + 0.7;
 
-  // Update and render each block
   for (const block of animatedBlocks) {
-    // Animate towards target
-    block.currentX = lerp(block.currentX, block.targetX, ANIMATION_SPEED * dt);
-    block.currentY = lerp(block.currentY, block.targetY, ANIMATION_SPEED * dt);
-    block.currentW = lerp(block.currentW, block.targetW, ANIMATION_SPEED * dt);
-    block.currentH = lerp(block.currentH, block.targetH, ANIMATION_SPEED * dt);
-
-    const x = block.currentX;
-    const y = block.currentY;
-    const w = block.currentW;
-    const h = block.currentH;
+    block.currentX = lerp(block.currentX, block.targetX, CONFIG.ANIMATION_SPEED * dt);
+    block.currentY = lerp(block.currentY, block.targetY, CONFIG.ANIMATION_SPEED * dt);
+    block.currentW = lerp(block.currentW, block.targetW, CONFIG.ANIMATION_SPEED * dt);
+    block.currentH = lerp(block.currentH, block.targetH, CONFIG.ANIMATION_SPEED * dt);
 
     const state = entryMap.get(block.id);
-
-    // Draw block with nested children (labels are drawn inside drawBlock)
-    drawBlock(ctx, x, y, w, h, state, pulsePhase, 0);
+    drawBlock(ctx, block.currentX, block.currentY, block.currentW, block.currentH, state, pulsePhase, 0);
   }
 
-  // Request next frame if animating
+  // Continue animation if needed
   if (isScanning || animatedBlocks.some(b =>
     Math.abs(b.currentX - b.targetX) > 0.5 ||
     Math.abs(b.currentY - b.targetY) > 0.5 ||
@@ -606,9 +700,7 @@ function startRenderLoop() {
   if (animationFrameId !== null) return;
 
   function render() {
-    if (gpu) {
-      gpu.render();
-    }
+    if (gpu) gpu.render();
     animationFrameId = requestAnimationFrame(render);
   }
   animationFrameId = requestAnimationFrame(render);
@@ -623,33 +715,13 @@ async function initGpu(): Promise<boolean> {
   canvas.width = Math.max(100, Math.floor(rect.width * dpr));
   canvas.height = Math.max(100, Math.floor(rect.height * dpr));
 
-  // IMPORTANT: WebGPU doesn't support nested children rendering yet
-  // Force Canvas2D for now to get nested subdirectory visualization working
-  const forceCanvas2D = true;
-
-  // Try WebGPU first (disabled for nested rendering support)
-  if (!forceCanvas2D) {
-    try {
-      if (navigator.gpu) {
-        gpu = await GpuTreemap.create(canvas);
-        console.log("Using WebGPU rendering (nested children NOT supported)");
-        setupCanvasEvents(canvas);
-        startRenderLoop();
-        return true;
-      }
-    } catch (e) {
-      console.warn("WebGPU failed:", e);
-    }
-  }
-
-  // Fallback to Canvas 2D (supports nested children!)
+  // Force Canvas2D for nested rendering support
   const ctx = canvas.getContext("2d");
   if (ctx) {
     canvas2d = ctx;
     useCanvas2D = true;
-    console.log("Using Canvas2D rendering (nested children SUPPORTED)");
+    console.log("Using Canvas2D rendering with N-level nesting support");
     setupCanvasEvents(canvas);
-    // Initial clear to show the canvas is ready
     ctx.fillStyle = "#0d0d14";
     ctx.fillRect(0, 0, canvas.width, canvas.height);
     lastRenderTime = performance.now();
@@ -671,9 +743,7 @@ function handleResize() {
   if (canvas.width !== width || canvas.height !== height) {
     canvas.width = width;
     canvas.height = height;
-    if (gpu) {
-      gpu.resize(width, height);
-    }
+    if (gpu) gpu.resize(width, height);
     updateGpuBlocks();
   }
 }
@@ -689,14 +759,15 @@ function showTooltip(state: EntryState, x: number, y: number) {
   const entry = state.entry;
   const stateIcon = state.scanState === 'complete' ? '✓' :
                     state.scanState === 'scanning' ? '⏳' : '⋯';
-  const stateLabel = state.scanState === 'complete' ? '' :
-                     state.scanState === 'scanning' ? ' (scanning...)' : ' (pending)';
+  const hasChildren = state.children && state.children.length > 0;
+  const clickHint = hasChildren ? '<div style="color:#4ade80;font-size:11px;margin-top:4px">Click to zoom in →</div>' : '';
 
   tooltip.innerHTML = `
     <div class="tooltip-name">${entry.is_directory ? "📁" : "📄"} ${entry.name} <span class="tooltip-state">${stateIcon}</span></div>
-    <div class="tooltip-size">${fmt(entry.size)}${stateLabel}</div>
+    <div class="tooltip-size">${fmt(entry.size)}</div>
     ${entry.path ? `<div class="tooltip-path">${entry.path}</div>` : ""}
     ${entry.child_count ? `<div class="tooltip-children">${fmtNumber(entry.child_count)} items</div>` : ""}
+    ${clickHint}
   `;
 
   const padding = 15;
@@ -724,14 +795,15 @@ function showTooltipForNested(nestedBlock: NestedBlock, x: number, y: number) {
   const state = nestedBlock.state;
   const stateIcon = state.scanState === 'complete' ? '✓' :
                     state.scanState === 'scanning' ? '⏳' : '⋯';
-  const stateLabel = state.scanState === 'complete' ? '' :
-                     state.scanState === 'scanning' ? ' (scanning...)' : ' (pending)';
+  const hasChildren = state.children && state.children.length > 0;
+  const clickHint = hasChildren ? '<div style="color:#4ade80;font-size:11px;margin-top:4px">Click to zoom in →</div>' : '';
 
   tooltip.innerHTML = `
     <div class="tooltip-name">${entry.is_directory ? "📁" : "📄"} ${entry.name} <span class="tooltip-state">${stateIcon}</span></div>
-    <div class="tooltip-size">${fmt(entry.size)}${stateLabel}</div>
+    <div class="tooltip-size">${fmt(entry.size)}</div>
     <div class="tooltip-path" style="opacity:0.6;font-size:10px">in ${nestedBlock.parentName}/</div>
     ${entry.path ? `<div class="tooltip-path">${entry.path}</div>` : ""}
+    ${clickHint}
   `;
 
   const padding = 15;
@@ -764,7 +836,6 @@ function getBlockAtCanvasPosition(canvasX: number, canvasY: number, canvas: HTML
 }
 
 function getNestedBlockAtPosition(canvasX: number, canvasY: number): NestedBlock | null {
-  // Check nested blocks (in reverse order for depth priority)
   for (let i = nestedBlocks.length - 1; i >= 0; i--) {
     const nb = nestedBlocks[i];
     if (canvasX >= nb.x && canvasX <= nb.x + nb.w &&
@@ -785,7 +856,6 @@ function setupCanvasEvents(canvas: HTMLCanvasElement) {
     const x = (e.clientX - rect.left) * scaleX;
     const y = (e.clientY - rect.top) * scaleY;
 
-    // Check nested blocks first (they're on top)
     const nestedBlock = getNestedBlockAtPosition(x, y);
     if (nestedBlock) {
       if (nestedBlock.state !== hoveredState) {
@@ -801,7 +871,6 @@ function setupCanvasEvents(canvas: HTMLCanvasElement) {
       return;
     }
 
-    // Check top-level blocks
     const block = getBlockAtCanvasPosition(x, y, canvas);
     if (block) {
       const state = entryMap.get(block.id);
@@ -833,47 +902,79 @@ function setupCanvasEvents(canvas: HTMLCanvasElement) {
     const x = (e.clientX - rect.left) * scaleX;
     const y = (e.clientY - rect.top) * scaleY;
 
+    // Check nested blocks first
+    const nestedBlock = getNestedBlockAtPosition(x, y);
+    if (nestedBlock && nestedBlock.state.entry.is_directory && nestedBlock.state.children && nestedBlock.state.children.length > 0) {
+      zoomInto(nestedBlock.state);
+      return;
+    }
+
     const block = getBlockAtCanvasPosition(x, y, canvas);
     if (block) {
       const state = entryMap.get(block.id);
-      console.log("Clicked block:", state?.entry.name, "path:", state?.entry.path, "isDir:", state?.entry.is_directory);
-      if (state && state.entry.is_directory && state.entry.path) {
-        console.log("Navigating to:", state.entry.path);
-        navigateTo(state.entry.path);
+      if (state && state.entry.is_directory && state.children && state.children.length > 0) {
+        zoomInto(state);
       }
     }
   });
 }
 
 // ============================================================================
-// Navigation
+// Navigation - Zoom into existing data (no rescan)
 // ============================================================================
 
-async function navigateTo(path: string) {
-  pathHistory.push(currentPath);
-  await scanDirectory(path);
+// Zoom into an entry's children without rescanning
+function zoomInto(state: EntryState) {
+  if (!state.children || state.children.length === 0) return;
+
+  // Save current view to stack
+  viewStack.push({
+    path: currentPath,
+    entries: entryStates,
+    parentEntry: state
+  });
+
+  // Update current view to show children
+  currentPath = state.entry.path;
+  entryStates = state.children;
+
   updateBackButton();
+  updateGpuBlocks();
+  updateStatsDisplay();
+
+  // Trigger animation
+  if (useCanvas2D) {
+    requestAnimationFrame(renderCanvas2D);
+  }
+}
+
+// Go back to previous view level
+function goBack() {
+  if (viewStack.length > 0) {
+    const prevView = viewStack.pop()!;
+    currentPath = prevView.path;
+    entryStates = prevView.entries;
+
+    updateBackButton();
+    updateGpuBlocks();
+    updateStatsDisplay();
+
+    if (useCanvas2D) {
+      requestAnimationFrame(renderCanvas2D);
+    }
+  }
 }
 
 function updateBackButton() {
   const pathDisplay = document.getElementById("current-path");
-  if (pathDisplay && pathHistory.length > 0) {
+  if (pathDisplay && viewStack.length > 0) {
     pathDisplay.innerHTML = `<span style="cursor:pointer;opacity:0.7;margin-right:8px" onclick="window.goBack()">← Back</span> ${currentPath}`;
   } else if (pathDisplay) {
     pathDisplay.textContent = currentPath;
   }
 }
 
-// Expose goBack to window for onclick
 (window as unknown as { goBack: typeof goBack }).goBack = goBack;
-
-async function goBack() {
-  if (pathHistory.length > 0) {
-    const prevPath = pathHistory.pop()!;
-    await scanDirectory(prevPath);
-    updateBackButton();
-  }
-}
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" || e.key === "Backspace") {
@@ -883,7 +984,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 // ============================================================================
-// Scanning
+// Scanning - Parallel Hierarchical with Threshold
 // ============================================================================
 
 async function cancelScan() {
@@ -897,48 +998,24 @@ async function cancelScan() {
 
 async function rescanDisk() {
   pathHistory = [];
+  viewStack = [];  // Reset zoom navigation
+  rootScanResult = [];
   await scanDirectory("/");
 }
 
-// Fill in sizes for nested child directories (they're already listed, just need sizes)
-async function loadChildSizesInBackground(directories: EntryState[]) {
-  // Sort by size descending - load biggest first since they're most visible
-  const sorted = [...directories].sort((a, b) => b.entry.size - a.entry.size);
+// Directories to skip
+const SKIP_DIRS = new Set(['.Spotlight-V100', '.fseventsd', '.Trashes', '.vol', '.DocumentRevisions-V100']);
 
-  for (const state of sorted) {
-    if (!state.children || state.children.length === 0) continue;
-
-    // Get sizes for child directories that are still pending
-    const pendingDirs = state.children.filter(c => c.entry.is_directory && c.scanState === 'pending');
-
-    if (pendingDirs.length === 0) continue;
-
-    // Scan child directories in parallel
-    await Promise.all(
-      pendingDirs.map(async (child) => {
-        if (child.entry.path) {
-          try {
-            const size = await invoke<number>("calc_dir_size", { path: child.entry.path });
-            child.entry.size = size;
-            child.scanState = 'complete';
-          } catch {
-            child.scanState = 'complete'; // Mark complete even on error
-          }
-        }
-      })
-    );
-
-    // Re-sort children by size and update display
-    state.children.sort((a, b) => b.entry.size - a.entry.size);
-    updateGpuBlocks();
-  }
-}
-
-// Main scan function - scans each directory individually for progressive updates
+// Main scan function - uses parallel hierarchical scan_topology
 async function scanDirectory(path: string) {
   currentPath = path;
   isScanning = true;
   scanStartTime = performance.now();
+
+  // Reset smoothing state
+  smoothedThroughput = 0;
+  lastBytes = 0;
+  lastTime = 0;
 
   const output = document.getElementById("output");
   const pathDisplay = document.getElementById("current-path");
@@ -948,7 +1025,7 @@ async function scanDirectory(path: string) {
   if (scanBtn) scanBtn.disabled = true;
   if (cancelBtn) cancelBtn.disabled = false;
   if (pathDisplay) pathDisplay.textContent = path;
-  if (output) output.textContent = "Starting scan...";
+  if (output) output.textContent = "Starting parallel hierarchical scan...";
 
   // Reset state
   entryStates = [];
@@ -957,98 +1034,54 @@ async function scanDirectory(path: string) {
   animatedBlocks = [];
   progressState = { dirs: 0, files: 0, bytes: 0, currentPath: "" };
 
+  showProgress();
+  updateGpuBlocks();
+
   try {
-    // Phase 1: Quick listing for immediate placeholder display
-    console.log("Listing directory:", path);
-    const children = await invoke<Entry[]>("list_dir", { path });
-    console.log("Found", children.length, "children:", children.map(c => c.name));
+    console.log(`Starting parallel hierarchical scan of ${path} with ${CONFIG.COVERAGE_PCT}% coverage target`);
 
-    // Initialize all entries - files are complete, directories are pending
-    entryStates = children.map(entry => ({
-      entry,
-      scanState: entry.is_directory ? 'pending' as const : 'complete' as const,
-    }));
+    // Use scan_topology for parallel hierarchical scanning
+    const result = await invoke<ScanResult>("scan_topology", {
+      path,
+      coveragePct: CONFIG.COVERAGE_PCT
+    });
 
-    // Show placeholders immediately
+    console.log(`Scan complete: ${result.total_size} bytes, ${result.dirs_scanned} dirs, ${result.files_found} files, ${result.elapsed_ms}ms`);
+
+    // Convert topology tree to EntryStates with N levels of nesting
+    entryStates = topologyToEntryStates(result.root, path, 0);
+
+    // Filter out system directories at root level
+    entryStates = entryStates.filter(s => !SKIP_DIRS.has(s.entry.name));
+
+    // Save root result for navigation
+    rootScanResult = entryStates;
+
+    // Update final progress state
+    progressState = {
+      dirs: result.dirs_scanned,
+      files: result.files_found,
+      bytes: result.total_size,
+      currentPath: path
+    };
+
+    // Final display update
     updateGpuBlocks();
     updateStatsDisplay();
-    if (output) output.textContent = `${children.length} items - scanning...`;
-    showProgress();
+    updateProgressDisplay();
 
-    // Phase 2: Scan each directory individually for progressive updates
-    const directories = entryStates.filter(s => s.entry.is_directory);
-    let completedCount = 0;
-    let totalBytes = entryStates.reduce((sum, s) => sum + s.entry.size, 0);
+    // Check threshold
+    const coverage = diskInfo.used > 0 ? (result.total_size / diskInfo.used) : 0;
+    const thresholdMet = coverage >= CONFIG.MIN_COVERAGE_THRESHOLD;
 
-    // Scan directories in parallel batches of 4 for good throughput + visual feedback
-    const BATCH_SIZE = 4;
-    for (let i = 0; i < directories.length; i += BATCH_SIZE) {
-      const batch = directories.slice(i, i + BATCH_SIZE);
+    const elapsed = result.elapsed_ms / 1000;
+    const throughput = result.total_size / elapsed / 1e9;
 
-      // Mark batch as scanning
-      batch.forEach(state => {
-        state.scanState = 'scanning';
-      });
-      updateGpuBlocks();
-
-      // Scan batch in parallel - get size AND list children immediately
-      const results = await Promise.all(
-        batch.map(async (state) => {
-          try {
-            // Start both in parallel - size calc AND child listing
-            const [size, childEntries] = await Promise.all([
-              invoke<number>("calc_dir_size", { path: state.entry.path }),
-              invoke<Entry[]>("list_dir", { path: state.entry.path }).catch(() => [] as Entry[])
-            ]);
-
-            // Create children immediately (files have sizes, dirs show as pending)
-            const children: EntryState[] = childEntries.slice(0, 15).map(child => ({
-              entry: child,
-              scanState: child.is_directory ? 'pending' as const : 'complete' as const,
-            }));
-            // Sort by size (files will be sorted, dirs will be at end with size 0)
-            children.sort((a, b) => b.entry.size - a.entry.size);
-
-            return { state, size, children, success: true };
-          } catch (e) {
-            console.warn(`Failed to scan ${state.entry.path}:`, e);
-            return { state, size: 0, children: [], success: false };
-          }
-        })
-      );
-
-      // Update completed entries with children visible immediately
-      for (const result of results) {
-        result.state.entry.size = result.size;
-        result.state.scanState = 'complete';
-        result.state.children = result.children;
-        // Debug: log .cache children
-        if (result.state.entry.name === '.cache') {
-          console.log(`SCAN: .cache completed, children=${result.children.length}`, result.children.map(c => c.entry.name));
-        }
-        totalBytes += result.size;
-        completedCount++;
-      }
-
-      // Re-sort by size and update display
-      entryStates.sort((a, b) => b.entry.size - a.entry.size);
-      updateGpuBlocks();
-      updateStatsDisplay();
-
-      if (output) {
-        output.textContent = `${completedCount}/${directories.length} dirs │ ${fmt(totalBytes)}`;
-      }
-    }
-
-    // Final update
-    const elapsed = (performance.now() - scanStartTime) / 1000;
-    const throughput = totalBytes / elapsed / 1e9;
     if (output) {
-      output.textContent = `${entryStates.length} items │ ${fmt(totalBytes)} │ ${elapsed.toFixed(1)}s │ ${throughput.toFixed(1)} GB/s`;
+      output.textContent = `${fmtNumber(entryStates.length)} items │ ${fmt(result.total_size)} │ ${elapsed.toFixed(1)}s │ ${throughput.toFixed(1)} GB/s${thresholdMet ? ' │ ✓ threshold met' : ''}`;
     }
 
-    // Phase 3: Fill in sizes for nested child directories (background)
-    loadChildSizesInBackground(entryStates.filter(s => s.entry.is_directory));
+    console.log(`Coverage: ${(coverage * 100).toFixed(1)}%, Threshold (${CONFIG.MIN_COVERAGE_THRESHOLD * 100}%): ${thresholdMet ? 'MET' : 'NOT MET'}`);
 
   } catch (e) {
     console.error("Scan error:", e);
@@ -1058,6 +1091,11 @@ async function scanDirectory(path: string) {
     hideProgress();
     if (scanBtn) scanBtn.disabled = false;
     if (cancelBtn) cancelBtn.disabled = true;
+
+    // Keep rendering for smooth animation completion
+    if (useCanvas2D) {
+      requestAnimationFrame(renderCanvas2D);
+    }
   }
 }
 
@@ -1066,9 +1104,10 @@ async function scanDirectory(path: string) {
 // ============================================================================
 
 let lastProgressUpdate = 0;
-const PROGRESS_THROTTLE_MS = 16; // ~60fps
+const PROGRESS_THROTTLE_MS = CONFIG.PROGRESS_UPDATE_INTERVAL_MS;
 
 async function setupProgressListener() {
+  // Listen for scan-progress events
   await listen<ProgressPayload>("scan-progress", (event) => {
     const now = performance.now();
     if (now - lastProgressUpdate < PROGRESS_THROTTLE_MS) return;
@@ -1078,12 +1117,13 @@ async function setupProgressListener() {
       dirs: event.payload.dirs,
       files: event.payload.files,
       bytes: event.payload.bytes,
-      currentPath: event.payload.current,
+      currentPath: event.payload.current || "",
     };
 
     requestAnimationFrame(() => {
       updateProgressDisplay();
       updateStatsDisplay();
+      if (useCanvas2D) renderCanvas2D();
     });
   });
 }
@@ -1103,7 +1143,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     return;
   }
 
-  // Wire up buttons
   if (scanBtn) scanBtn.addEventListener("click", rescanDisk);
   if (cancelBtn) {
     cancelBtn.addEventListener("click", cancelScan);
@@ -1112,10 +1151,10 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   window.addEventListener("resize", handleResize);
 
-  output.textContent = "🚀 Initializing...";
+  output.textContent = "Initializing...";
   stats.textContent = "Getting disk info...";
 
-  // Get disk info first
+  // Get disk info
   try {
     const [total, used, free] = await invoke<[number, number, number]>("get_disk_info");
     diskInfo = { total, used, free };
@@ -1127,15 +1166,15 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   const gpuOk = await initGpu();
   if (!gpuOk) {
-    output.textContent = "⚠️ Renderer not available";
+    output.textContent = "Renderer not available";
     return;
   }
 
   await setupProgressListener();
 
-  // Start with full disk scan automatically
+  // Start full disk scan
   try {
-    output.textContent = "Scanning entire disk...";
+    output.textContent = "Scanning entire disk (parallel hierarchical)...";
     console.log("Starting full disk scan from /");
     await scanDirectory("/");
   } catch (e) {

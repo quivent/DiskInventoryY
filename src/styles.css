@@ -212,11 +212,12 @@ h1 {
 .progress-bar-top {
   height: 100%;
   width: 0%;
-  background: linear-gradient(90deg, #0f2e73 0%, #2563eb 40%, #4d94d9 70%, #8cc0eb 100%);
+  background: linear-gradient(90deg, #2563eb 0%, #4d94d9 50%, #60a5fa 100%);
   border-radius: 4px;
-  transition: width 0.2s ease-out;
+  transition: width 0.3s ease-out;
   position: relative;
-  box-shadow: 0 0 10px rgba(77, 148, 217, 0.5);
+  box-shadow: 0 0 12px rgba(77, 148, 217, 0.6), inset 0 1px 0 rgba(255,255,255,0.3);
+  min-width: 2px; /* Ensure visibility even at low % */
 }
 
 .progress-bar-top::after {
