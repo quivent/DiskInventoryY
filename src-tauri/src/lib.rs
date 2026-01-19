@@ -273,6 +273,14 @@ async fn scan_topology(app: AppHandle, path: String, coverage_pct: Option<f64>) 
     Ok(result)
 }
 
+/// Directories to skip during scanning (system dirs that block or are not useful)
+const SKIP_DIRS: &[&str] = &[
+    "System", "private", "cores", "dev", "etc", "tmp", "var",
+    "sbin", "bin", "usr", "opt", "nix", "Volumes",
+    ".Spotlight-V100", ".fseventsd", ".Trashes", ".vol",
+    ".DocumentRevisions-V100", ".TemporaryItems",
+];
+
 /// Streaming scan - scans level 1 directories sequentially and emits each result as it completes
 #[tauri::command]
 async fn scan_streaming(app: AppHandle, path: String) -> Result<ScanResult, String> {
@@ -289,7 +297,8 @@ async fn scan_streaming(app: AppHandle, path: String) -> Result<ScanResult, Stri
             .filter_map(|e| e.ok())
             .filter(|e| {
                 let name = e.file_name().to_string_lossy().to_string();
-                !name.starts_with('.')  // Skip hidden dirs for speed
+                // Skip hidden dirs and system directories
+                !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str())
             })
             .collect();
 
@@ -310,6 +319,13 @@ async fn scan_streaming(app: AppHandle, path: String) -> Result<ScanResult, Stri
             let is_dir = entry.metadata().map(|m| m.is_dir()).unwrap_or(false);
 
             if is_dir {
+                // Check if we can actually read this directory
+                if std::fs::read_dir(&entry_path).is_err() {
+                    eprintln!("Skipping unreadable directory: {}", name);
+                    completed += 1;
+                    continue;
+                }
+
                 // Scan this directory using full scanner
                 let config = ScanConfig {
                     num_workers: num_cpus::get().min(16),
