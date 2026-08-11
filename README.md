@@ -1,12 +1,44 @@
-# DiskInventoryY
+<div align="center">
 
-A blazingly fast disk space analyzer for macOS that shows you what's eating your storage in seconds, not minutes.
+```
+  ___  _    _  ___                 _                 _  _ 
+ |   \(_)__| |/ (_)_ ___ _____ _ _| |_ ___ _ _ _  _ | || |
+ | |) | (_-< ' <| | ' \ V / -_) '_|  _/ _ \ '_| || | \_, |
+ |___/|_/__/_|\_\_|_||_\_/\___|_|  \__\___/_|  \_, | |__/ 
+                                               |__/       
+```
 
-## What It Does
+**DiskInventoryY**
+
+*A blazingly fast disk space analyzer for macOS that shows you what's eating your storage in seconds, not minutes.*
+
+[![macOS](https://img.shields.io/badge/macOS-000000?style=for-the-badge&logo=apple&logoColor=white)](#)
+[![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white)](#)
+[![TypeScript](https://img.shields.io/badge/typescript-%23007ACC.svg?style=for-the-badge&logo=typescript&logoColor=white)](#)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=for-the-badge)](https://opensource.org/licenses/MIT)
+
+</div>
+
+---
+
+## 📋 Table of Contents
+- [🎯 Overview](#-overview)
+- [⚡ Performance](#-performance)
+- [✨ Features](#-features)
+- [📦 Quick Start](#-quick-start)
+- [🔧 Tech Stack](#-tech-stack)
+- [🤝 Contributing](#-contributing)
+- [📄 License](#-license)
+
+---
+
+## 🎯 Overview
 
 DiskInventoryY scans your disk intelligently, surfacing the biggest space consumers almost immediately. Instead of methodically crawling every file before showing anything, it prioritizes likely bloat locations and streams results in real-time.
 
-## Performance
+---
+
+## ⚡ Performance
 
 ### Why It's Fast
 
@@ -40,9 +72,11 @@ Example output (Apple Silicon SSD):
 
 **~1,600x fewer syscalls → ~4x faster** (on NVMe SSD)
 
-On slower storage (HDD, network drives), expect 10-50x speedup as I/O latency dominates.
+> [!TIP]
+> On slower storage (HDD, network drives), expect 10-50x speedup as I/O latency dominates.
 
-### It's Not About Rust vs Swift
+<details>
+<summary>It's Not About Rust vs Swift</summary>
 
 The performance win comes from the **syscall choice**, not the language:
 
@@ -53,16 +87,33 @@ let result = getattrlistbulk(fd, &attrList, buffer, bufferSize, options)
 ```
 
 Apple provides `getattrlistbulk` as a C API but doesn't expose it through Swift's `FileManager`. We use the [`getattrlistbulk`](https://github.com/...) Rust crate to access this optimized path.
+</details>
 
-## Tech Stack
+---
 
-- **Backend**: Rust + Tauri 2.0
-- **Frontend**: TypeScript + Vite
-- **Key Dependency**: `getattrlistbulk` crate for bulk macOS metadata
+## ✨ Features
 
-## Quick Start
+- **Instant Results**: See major space hogs within seconds of starting a scan
+- **Smart Prioritization**: Scans high-impact directories first (caches, build artifacts, downloads)
+- **Live Updates**: Results stream in as scanning progresses
+- **Cancellable**: Stop scans at any time
+- **Native macOS**: Uses platform-specific APIs for maximum performance
+
+---
+
+## 📦 Quick Start
+
+> [!IMPORTANT]
+> **Requirements**:
+> - **macOS 10.15+** (Catalina or later)
+> - **Node.js 18+**
+> - **Rust 1.70+**
 
 ```bash
+# Clone the repository
+git clone https://github.com/yourusername/DiskInventoryY.git
+cd DiskInventoryY
+
 # Install dependencies
 npm install
 
@@ -73,15 +124,18 @@ cargo tauri dev
 cargo tauri build
 ```
 
-## Features
+The built app will be in `src-tauri/target/release/bundle/`.
 
-- **Instant Results**: See major space hogs within seconds of starting a scan
-- **Smart Prioritization**: Scans high-impact directories first (caches, build artifacts, downloads)
-- **Live Updates**: Results stream in as scanning progresses
-- **Cancellable**: Stop scans at any time
-- **Native macOS**: Uses platform-specific APIs for maximum performance
+---
 
-## Project Structure
+## 🔧 Tech Stack
+
+- **Backend**: Rust + Tauri 2.0
+- **Frontend**: TypeScript + Vite
+- **Key Dependency**: `getattrlistbulk` crate for bulk macOS metadata
+
+<details>
+<summary>Project Structure</summary>
 
 ```
 DiskInventoryY/
@@ -95,28 +149,16 @@ DiskInventoryY/
 │       └── types.rs     # Data structures, priority rules
 └── package.json
 ```
+</details>
 
-## Requirements
+---
 
-- **macOS 10.15+** (Catalina or later)
-- **Node.js 18+**
-- **Rust 1.70+**
-
-## Building from Source
-
-```bash
-git clone https://github.com/yourusername/DiskInventoryY.git
-cd DiskInventoryY
-npm install
-cargo tauri build
-```
-
-The built app will be in `src-tauri/target/release/bundle/`.
-
-## License
-
-MIT License - See LICENSE file for details.
-
-## Contributing
+## 🤝 Contributing
 
 Contributions welcome! See [CLAUDE.md](CLAUDE.md) for development guidelines.
+
+---
+
+## 📄 License
+
+MIT License - See LICENSE file for details.
