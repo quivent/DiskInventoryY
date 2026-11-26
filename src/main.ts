@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { GpuTreemap, TreemapBlock, calculateTreemapLayout } from "./gpu-treemap";
+import { open } from "@tauri-apps/plugin-dialog";
+import { TreemapBlock, calculateTreemapLayout } from "./gpu-treemap";
 
 // ============================================================================
 // Types
@@ -12,11 +13,15 @@ interface Entry {
   size: number;
   is_directory: boolean;
   is_symlink: boolean;
+  unreadable?: boolean;
   child_count?: number;
 }
 
 interface TopologyNode {
   name: string;
+  path: string;
+  is_aggregated: boolean;
+  unreadable: boolean;
   size: number;
   is_dir: boolean;
   file_count: number;
@@ -30,7 +35,9 @@ interface ScanResult {
   total_dirs: number;
   scan_time_secs: number;
   errors: number;
-  throughput_gbps: number;
+  skipped_mounts: number;
+  skipped_cloud_folders: number;
+  cancelled: boolean;
 }
 
 interface EntryState {
@@ -41,11 +48,10 @@ interface EntryState {
 }
 
 interface ProgressPayload {
-  dirs: number;
-  files: number;
-  bytes: number;
-  current?: string;
-  throughput_gbps?: number;
+  dirs_scanned: number;
+  files_found: number;
+  bytes_found: number;
+  current_path: string;
 }
 
 // ============================================================================
@@ -54,16 +60,15 @@ interface ProgressPayload {
 
 const CONFIG = {
   // Scan settings
-  MIN_COVERAGE_THRESHOLD: 0.85,  // 85% of disk must be scanned before "complete"
   MAX_NESTED_DEPTH: 4,           // N layers deep for visualization
-  COVERAGE_PCT: 97.0,            // Target coverage for topology aggregation
 
   // Visual settings
   MAX_CHILDREN_PER_LEVEL: 20,    // Max items per hierarchy level
   MIN_BLOCK_SIZE_PX: 40,         // Minimum block size to show children
 
   // Performance settings
-  PROGRESS_UPDATE_INTERVAL_MS: 50,
+  MAX_OVERVIEW_BLOCKS: 96,
+  RESULTS_PER_PAGE: 120,
   ANIMATION_SPEED: 0.12,
 
   // Smoothing for stable metrics
@@ -76,23 +81,25 @@ const CONFIG = {
 
 let currentPath = "";
 let isScanning = false;
-let pathHistory: string[] = [];
+let scanId = 0;
+let resultPage = 0;
+let unshared = false;
+let scanStatus = "";
 let entryStates: EntryState[] = [];
-let scanStartTime = 0;
 
 // View stack for zoom navigation (no rescan needed)
 interface ViewState {
   path: string;
   entries: EntryState[];
-  parentEntry?: EntryState;  // The entry we zoomed into
+  status: string;
+  query: string;
+  page: number;
 }
 let viewStack: ViewState[] = [];
-let rootScanResult: EntryState[] = [];  // Original full scan result
 
 // Disk info (total, used, free)
 let diskInfo = {
   total: 0,
-  used: 0,
   free: 0,
 };
 
@@ -109,14 +116,12 @@ let smoothedThroughput = 0;
 let lastBytes = 0;
 let lastTime = 0;
 
-// GPU renderer
-let gpu: GpuTreemap | null = null;
 let gpuBlocks: TreemapBlock[] = [];
 let entryMap: Map<number, EntryState> = new Map();
 
 // Canvas 2D fallback
 let canvas2d: CanvasRenderingContext2D | null = null;
-let useCanvas2D = false;
+
 
 // Nested block tracking for tooltips
 interface NestedBlock {
@@ -135,9 +140,9 @@ let nestedBlocks: NestedBlock[] = [];
 
 function fmt(bytes: number): string {
   if (bytes < 1024) return bytes + " B";
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
-  if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + " MB";
-  return (bytes / 1024 / 1024 / 1024).toFixed(2) + " GB";
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KiB";
+  if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + " MiB";
+  return (bytes / 1024 / 1024 / 1024).toFixed(2) + " GiB";
 }
 
 function fmtNumber(n: number): string {
@@ -173,53 +178,14 @@ function calculateSmoothedThroughput(currentBytes: number, currentTime: number):
 function updateStatsDisplay() {
   const stats = document.getElementById("stats");
   if (!stats) return;
-
-  // Current view size (what's visible now)
-  const viewSize = entryStates.reduce((sum, e) => sum + e.entry.size, 0);
-  const totalScannedSize = progressState.bytes || viewSize;
-  const elapsed = scanStartTime > 0 ? (performance.now() - scanStartTime) / 1000 : 0;
-  const throughput = calculateSmoothedThroughput(totalScannedSize, performance.now());
-
-  // Disk info
-  const diskTotal = diskInfo.total > 0 ? fmt(diskInfo.total) : '...';
-  const diskUsed = diskInfo.used > 0 ? fmt(diskInfo.used) : '...';
-  const usedPercent = diskInfo.total > 0 ? Math.round((diskInfo.used / diskInfo.total) * 100) : 0;
-
-  // Coverage calculation
-  const coverage = diskInfo.used > 0 ? (totalScannedSize / diskInfo.used) : 0;
-  const coveragePercent = Math.min(100, Math.round(coverage * 100));
-  const thresholdMet = coverage >= CONFIG.MIN_COVERAGE_THRESHOLD;
-
-  // Check if we're zoomed in
-  const isZoomed = viewStack.length > 0;
-  const itemCount = entryStates.length;
-
-  if (isScanning) {
-    stats.innerHTML = `
-      <span class="disk-info">💾 ${diskUsed} / ${diskTotal} (${usedPercent}%)</span>
-      <span class="scan-progress">📊 ${fmt(totalScannedSize)} (${coveragePercent}%${thresholdMet ? ' ✓' : ''})</span>
-      <span><strong>${fmtNumber(progressState.dirs)}</strong> dirs</span>
-      <span><strong>${fmtNumber(progressState.files)}</strong> files</span>
-      <span><strong>${elapsed.toFixed(1)}s</strong></span>
-      <span class="throughput"><strong>${throughput.toFixed(1)} GB/s</strong></span>
-    `;
-  } else if (isZoomed) {
-    // Zoomed view - show current folder context
-    stats.innerHTML = `
-      <span class="disk-info">📂 Viewing: <strong>${currentPath}</strong></span>
-      <span class="size-stat">📁 <strong>${fmt(viewSize)}</strong></span>
-      <span><strong>${fmtNumber(itemCount)}</strong> items</span>
-      <span style="opacity:0.6">Depth: ${viewStack.length}</span>
-    `;
-  } else {
-    stats.innerHTML = `
-      <span class="disk-info">💾 ${diskUsed} / ${diskTotal} (${usedPercent}%)</span>
-      <span class="size-stat">📁 <strong>${fmt(totalScannedSize)}</strong> (${coveragePercent}%)</span>
-      <span><strong>${fmtNumber(progressState.dirs)}</strong> dirs</span>
-      <span><strong>${fmtNumber(progressState.files)}</strong> files</span>
-      <span><strong>${elapsed.toFixed(1)}s</strong></span>
-    `;
-  }
+  const viewSize = entryStates.reduce((sum, state) => sum + state.entry.size, 0);
+  const measured = isScanning ? progressState.bytes : viewSize;
+  const metric = unshared ? "unshared" : "allocated";
+  const disk = diskInfo.total > 0 ? `${fmt(diskInfo.free)} free of ${fmt(diskInfo.total)}` : "";
+  const detail = isScanning
+    ? `${fmtNumber(progressState.dirs)} folders · ${fmtNumber(progressState.files)} files · ${calculateSmoothedThroughput(measured, performance.now()).toFixed(1)} GB/s`
+    : `${fmtNumber(entryStates.length)} items shown`;
+  stats.textContent = [disk, `${fmt(measured)} ${metric}`, detail].filter(Boolean).join("  ·  ");
 }
 
 function showProgress() {
@@ -233,36 +199,13 @@ function hideProgress() {
 }
 
 function updateProgressDisplay() {
-  const bar = document.getElementById("progress-bar");
-  const percentEl = document.getElementById("progress-percent");
-  const labelEl = document.getElementById("progress-label");
-  const detailEl = document.getElementById("progress-detail");
-
-  const scannedSize = progressState.bytes || entryStates.reduce((sum, e) => sum + e.entry.size, 0);
-
-  // Progress based on bytes scanned vs disk used (capped at 100%)
-  const percent = diskInfo.used > 0
-    ? Math.min(100, (scannedSize / diskInfo.used) * 100)
-    : 0;
-
-  // Check if threshold met
-  const thresholdMet = (scannedSize / diskInfo.used) >= CONFIG.MIN_COVERAGE_THRESHOLD;
-
-  if (bar) {
-    bar.style.width = `${percent}%`;
-    // Green gradient when threshold met, blue during scanning
-    bar.style.background = thresholdMet
-      ? 'linear-gradient(90deg, #22c55e 0%, #4ade80 50%, #86efac 100%)'
-      : 'linear-gradient(90deg, #2563eb 0%, #4d94d9 50%, #60a5fa 100%)';
-  }
-  if (percentEl) percentEl.textContent = `${Math.round(percent)}%`;
-  if (labelEl) labelEl.textContent = `${fmt(scannedSize)} scanned`;
-  if (detailEl) {
+  const label = document.getElementById("progress-label");
+  const detail = document.getElementById("progress-detail");
+  if (label) label.textContent = `${fmt(progressState.bytes)} scanned`;
+  if (detail) {
     const path = progressState.currentPath;
-    const maxLen = 50;
-    const display = path.length > maxLen ? "..." + path.slice(-maxLen) : path;
-    detailEl.textContent = display;
-    detailEl.title = path;
+    detail.textContent = path.length > 60 ? "…" + path.slice(-60) : path;
+    detail.title = path;
   }
 }
 
@@ -270,18 +213,15 @@ function updateProgressDisplay() {
 // Topology to EntryState Conversion
 // ============================================================================
 
-function topologyToEntryStates(node: TopologyNode, parentPath: string, depth: number): EntryState[] {
+function topologyToEntryStates(node: TopologyNode, depth: number): EntryState[] {
   if (depth > CONFIG.MAX_NESTED_DEPTH) return [];
 
   const states: EntryState[] = [];
 
-  // Sort children by size descending, take top N
-  const sortedChildren = [...node.children]
-    .sort((a, b) => b.size - a.size)
-    .slice(0, CONFIG.MAX_CHILDREN_PER_LEVEL);
+  const sortedChildren = [...node.children].sort((a, b) => b.size - a.size);
 
   for (const child of sortedChildren) {
-    const childPath = parentPath === "/" ? `/${child.name}` : `${parentPath}/${child.name}`;
+    const childPath = child.is_aggregated ? "" : child.path;
 
     const state: EntryState = {
       entry: {
@@ -290,6 +230,7 @@ function topologyToEntryStates(node: TopologyNode, parentPath: string, depth: nu
         size: child.size,
         is_directory: child.is_dir,
         is_symlink: false,
+        unreadable: child.unreadable,
         child_count: child.is_dir ? child.file_count : undefined,
       },
       scanState: 'complete',
@@ -298,7 +239,7 @@ function topologyToEntryStates(node: TopologyNode, parentPath: string, depth: nu
 
     // Recursively add children for directories
     if (child.is_dir && child.children.length > 0) {
-      state.children = topologyToEntryStates(child, childPath, depth + 1);
+      state.children = topologyToEntryStates(child, depth + 1);
     }
 
     states.push(state);
@@ -357,37 +298,33 @@ function sizeToColor(size: number, depth: number = 0): [number, number, number, 
   }
 }
 
-function updateGpuBlocks() {
-  if (!gpu && !useCanvas2D) return;
-
+function updateTreemap() {
+  if (!canvas2d) return;
   entryMap.clear();
-
-  // Sort by size descending
   const sorted = [...entryStates].sort((a, b) => b.entry.size - a.entry.size);
-
-  const items = sorted.map((e, i) => {
-    entryMap.set(i, e);
-    return { size: Math.max(1, e.entry.size), id: i };
-  });
-
-  const total = items.reduce((sum, i) => sum + i.size, 0);
-
-  const baseBlocks = calculateTreemapLayout(items, 0, 0, 1, 1, total, 0);
-
-  gpuBlocks = baseBlocks.map(block => {
-    const state = entryMap.get(block.id);
-    if (state) {
-      return { ...block, color: getScanStateColor(state) };
-    }
-    return block;
-  });
-
-  if (gpu) {
-    gpu.updateBlocks(gpuBlocks);
-  } else if (useCanvas2D) {
-    updateAnimatedBlocks();
-    renderCanvas2D();
+  const shown = sorted.slice(0, CONFIG.MAX_OVERVIEW_BLOCKS);
+  const rest = sorted.slice(CONFIG.MAX_OVERVIEW_BLOCKS);
+  const remainingBytes = rest.reduce((sum, state) => sum + state.entry.size, 0);
+  if (rest.length && (remainingBytes > 0 || !shown.some(state => state.entry.size > 0))) {
+    shown.push({
+      entry: { name: `${fmtNumber(rest.length)} more items`, path: "", size: remainingBytes, is_directory: false, is_symlink: false },
+      scanState: "complete",
+      depth: 0,
+    });
   }
+  const hasBytes = shown.some(({entry}) => entry.size > 0);
+  const items = shown.flatMap((state, id) => {
+    if (hasBytes && state.entry.size === 0) return [];
+    entryMap.set(id, state);
+    return [{ size: hasBytes ? state.entry.size : 1, id }];
+  });
+  const total = items.reduce((sum, item) => sum + item.size, 0);
+  gpuBlocks = calculateTreemapLayout(items, 0, 0, 1, 1, total, 0).map(block => ({
+    ...block,
+    color: getScanStateColor(entryMap.get(block.id)!),
+  }));
+  updateAnimatedBlocks();
+  requestCanvasFrame();
 }
 
 // Animation state for smooth transitions
@@ -688,71 +625,57 @@ function renderCanvas2D() {
     Math.abs(b.currentW - b.targetW) > 0.5 ||
     Math.abs(b.currentH - b.targetH) > 0.5
   )) {
-    requestAnimationFrame(renderCanvas2D);
+    requestCanvasFrame();
   }
 }
 
 // ============================================================================
-// GPU/Canvas Setup
+// Canvas setup
 // ============================================================================
 
 let animationFrameId: number | null = null;
 
-function startRenderLoop() {
+function requestCanvasFrame() {
   if (animationFrameId !== null) return;
-
-  function render() {
-    if (gpu) gpu.render();
-    animationFrameId = requestAnimationFrame(render);
-  }
-  animationFrameId = requestAnimationFrame(render);
+  animationFrameId = requestAnimationFrame(() => {
+    animationFrameId = null;
+    renderCanvas2D();
+  });
 }
 
-async function initGpu(): Promise<boolean> {
-  const canvas = document.getElementById("treemap-canvas") as HTMLCanvasElement;
+function initCanvas(): boolean {
+  const canvas = document.querySelector<HTMLCanvasElement>("#treemap-canvas");
   if (!canvas) return false;
-
-  const rect = canvas.getBoundingClientRect();
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = Math.max(100, Math.floor(rect.width * dpr));
-  canvas.height = Math.max(100, Math.floor(rect.height * dpr));
-
-  // Force Canvas2D for nested rendering support
-  const ctx = canvas.getContext("2d");
-  if (ctx) {
-    canvas2d = ctx;
-    useCanvas2D = true;
-    console.log("Using Canvas2D rendering with N-level nesting support");
-    setupCanvasEvents(canvas);
-    ctx.fillStyle = "#0d0d14";
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-    lastRenderTime = performance.now();
-    return true;
-  }
-
-  return false;
+  canvas2d = canvas.getContext("2d");
+  if (!canvas2d) return false;
+  setupCanvasEvents(canvas);
+  new ResizeObserver(handleResize).observe(canvas);
+  window.addEventListener("resize", handleResize);
+  lastRenderTime = performance.now();
+  handleResize();
+  return true;
 }
 
 function handleResize() {
-  const canvas = document.getElementById("treemap-canvas") as HTMLCanvasElement;
+  const canvas = canvas2d?.canvas;
   if (!canvas) return;
-
   const rect = canvas.getBoundingClientRect();
   const dpr = window.devicePixelRatio || 1;
-  const width = Math.floor(rect.width * dpr);
-  const height = Math.floor(rect.height * dpr);
-
-  if (canvas.width !== width || canvas.height !== height) {
-    canvas.width = width;
-    canvas.height = height;
-    if (gpu) gpu.resize(width, height);
-    updateGpuBlocks();
-  }
+  const width = Math.max(1, Math.round(rect.width * dpr));
+  const height = Math.max(1, Math.round(rect.height * dpr));
+  if (canvas.width === width && canvas.height === height) return;
+  canvas.width = width;
+  canvas.height = height;
+  updateTreemap();
 }
 
 // ============================================================================
 // Tooltip
 // ============================================================================
+
+function escapeHtml(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
 
 function showTooltip(state: EntryState, x: number, y: number) {
   const tooltip = document.getElementById("tooltip");
@@ -765,9 +688,9 @@ function showTooltip(state: EntryState, x: number, y: number) {
   const clickHint = hasChildren ? '<div style="color:#4ade80;font-size:11px;margin-top:4px">Click to zoom in →</div>' : '';
 
   tooltip.innerHTML = `
-    <div class="tooltip-name">${entry.is_directory ? "📁" : "📄"} ${entry.name} <span class="tooltip-state">${stateIcon}</span></div>
+    <div class="tooltip-name">${entry.is_directory ? "📁" : "📄"} ${escapeHtml(entry.name)} <span class="tooltip-state">${stateIcon}</span></div>
     <div class="tooltip-size">${fmt(entry.size)}</div>
-    ${entry.path ? `<div class="tooltip-path">${entry.path}</div>` : ""}
+    ${entry.path ? `<div class="tooltip-path">${escapeHtml(entry.path)}</div>` : ""}
     ${entry.child_count ? `<div class="tooltip-children">${fmtNumber(entry.child_count)} items</div>` : ""}
     ${clickHint}
   `;
@@ -801,10 +724,10 @@ function showTooltipForNested(nestedBlock: NestedBlock, x: number, y: number) {
   const clickHint = hasChildren ? '<div style="color:#4ade80;font-size:11px;margin-top:4px">Click to zoom in →</div>' : '';
 
   tooltip.innerHTML = `
-    <div class="tooltip-name">${entry.is_directory ? "📁" : "📄"} ${entry.name} <span class="tooltip-state">${stateIcon}</span></div>
+    <div class="tooltip-name">${entry.is_directory ? "📁" : "📄"} ${escapeHtml(entry.name)} <span class="tooltip-state">${stateIcon}</span></div>
     <div class="tooltip-size">${fmt(entry.size)}</div>
-    <div class="tooltip-path" style="opacity:0.6;font-size:10px">in ${nestedBlock.parentName}/</div>
-    ${entry.path ? `<div class="tooltip-path">${entry.path}</div>` : ""}
+    <div class="tooltip-path" style="opacity:0.6;font-size:10px">in ${escapeHtml(nestedBlock.parentName)}/</div>
+    ${entry.path ? `<div class="tooltip-path">${escapeHtml(entry.path)}</div>` : ""}
     ${clickHint}
   `;
 
@@ -824,17 +747,12 @@ function showTooltipForNested(nestedBlock: NestedBlock, x: number, y: number) {
 // Canvas Events
 // ============================================================================
 
-function getBlockAtCanvasPosition(canvasX: number, canvasY: number, canvas: HTMLCanvasElement): TreemapBlock | null {
-  const nx = canvasX / canvas.width;
-  const ny = canvasY / canvas.height;
-
-  for (let i = gpuBlocks.length - 1; i >= 0; i--) {
-    const b = gpuBlocks[i];
-    if (nx >= b.x && nx <= b.x + b.width && ny >= b.y && ny <= b.y + b.height) {
-      return b;
-    }
+function getBlockAtCanvasPosition(x: number, y: number): AnimatedBlock | undefined {
+  for (let index = animatedBlocks.length - 1; index >= 0; index--) {
+    const block = animatedBlocks[index];
+    if (x >= block.currentX && x <= block.currentX + block.currentW &&
+        y >= block.currentY && y <= block.currentY + block.currentH) return block;
   }
-  return null;
 }
 
 function getNestedBlockAtPosition(canvasX: number, canvasY: number): NestedBlock | null {
@@ -873,7 +791,7 @@ function setupCanvasEvents(canvas: HTMLCanvasElement) {
       return;
     }
 
-    const block = getBlockAtCanvasPosition(x, y, canvas);
+    const block = getBlockAtCanvasPosition(x, y);
     if (block) {
       const state = entryMap.get(block.id);
       if (state && state !== hoveredState) {
@@ -906,15 +824,15 @@ function setupCanvasEvents(canvas: HTMLCanvasElement) {
 
     // Check nested blocks first
     const nestedBlock = getNestedBlockAtPosition(x, y);
-    if (nestedBlock && nestedBlock.state.entry.is_directory && nestedBlock.state.children && nestedBlock.state.children.length > 0) {
+    if (nestedBlock && nestedBlock.state.entry.is_directory) {
       zoomInto(nestedBlock.state);
       return;
     }
 
-    const block = getBlockAtCanvasPosition(x, y, canvas);
+    const block = getBlockAtCanvasPosition(x, y);
     if (block) {
       const state = entryMap.get(block.id);
-      if (state && state.entry.is_directory && state.children && state.children.length > 0) {
+      if (state && state.entry.is_directory) {
         zoomInto(state);
       }
     }
@@ -922,371 +840,276 @@ function setupCanvasEvents(canvas: HTMLCanvasElement) {
 }
 
 // ============================================================================
-// Navigation - Zoom into existing data (no rescan)
+// Navigation and scanning
 // ============================================================================
 
-// Zoom into an entry's children without rescanning
-function zoomInto(state: EntryState) {
-  if (!state.children || state.children.length === 0) return;
-
-  // Save current view to stack
-  viewStack.push({
-    path: currentPath,
-    entries: entryStates,
-    parentEntry: state
-  });
-
-  // Update current view to show children
-  currentPath = state.entry.path;
-  entryStates = state.children;
-
-  updateBackButton();
-  updateGpuBlocks();
+function showCurrentView() {
+  const path = document.getElementById("current-path");
+  if (path) path.textContent = currentPath;
+  const back = document.getElementById("back-btn") as HTMLButtonElement;
+  back.disabled = isScanning || viewStack.length === 0;
+  const output = document.getElementById("output");
+  if (output) output.textContent = scanStatus;
+  updateTreemap();
+  updateInventoryList();
   updateStatsDisplay();
+}
 
-  // Trigger animation
-  if (useCanvas2D) {
-    requestAnimationFrame(renderCanvas2D);
+async function zoomInto(state: EntryState) {
+  if (isScanning || !state.entry.is_directory || !state.entry.path) return;
+  const filter = document.querySelector<HTMLInputElement>("#filter")!;
+  viewStack.push({ path: currentPath, entries: entryStates, status: scanStatus, query: filter.value, page: resultPage });
+  filter.value = "";
+  resultPage = 0;
+  if (state.children?.length && state.children.every(child => child.entry.path)) {
+    currentPath = state.entry.path;
+    entryStates = state.children;
+    scanStatus = "";
+    showCurrentView();
+  } else {
+    await scanDirectory(state.entry.path);
   }
 }
 
-// Go back to previous view level
 function goBack() {
-  if (viewStack.length > 0) {
-    const prevView = viewStack.pop()!;
-    currentPath = prevView.path;
-    entryStates = prevView.entries;
+  if (isScanning) return;
+  const previous = viewStack.pop();
+  if (!previous) return;
+  currentPath = previous.path;
+  entryStates = previous.entries;
+  scanStatus = previous.status;
+  document.querySelector<HTMLInputElement>("#filter")!.value = previous.query;
+  resultPage = previous.page;
+  showCurrentView();
+}
 
-    updateBackButton();
-    updateGpuBlocks();
-    updateStatsDisplay();
-
-    if (useCanvas2D) {
-      requestAnimationFrame(renderCanvas2D);
+function updateInventoryList() {
+  const rows = document.getElementById("inventory-rows");
+  const filter = document.getElementById("filter") as HTMLInputElement;
+  if (!rows || !filter) return;
+  const query = filter.value.trim().toLocaleLowerCase();
+  const states = entryStates.filter(({ entry }) => entry.name.toLocaleLowerCase().includes(query));
+  states.sort((a, b) => b.entry.size - a.entry.size);
+  const fragment = document.createDocumentFragment();
+  const perPage = CONFIG.RESULTS_PER_PAGE;
+  const pages = Math.max(1, Math.ceil(states.length / perPage));
+  resultPage = Math.min(resultPage, pages - 1);
+  const start = resultPage * perPage;
+  const pager = document.querySelector<HTMLElement>("#result-pager")!;
+  pager.hidden = pages <= 1;
+  document.querySelector<HTMLButtonElement>("#results-prev")!.disabled = resultPage === 0;
+  document.querySelector<HTMLButtonElement>("#results-next")!.disabled = resultPage >= pages - 1;
+  document.querySelector("#result-range")!.textContent = `${fmtNumber(start + 1)}–${fmtNumber(Math.min(start + perPage, states.length))} of ${fmtNumber(states.length)}`;
+  for (const state of states.slice(start, start + perPage)) {
+    const { entry } = state;
+    const row = document.createElement("li");
+    const name = document.createElement(entry.is_directory ? "button" : "span");
+    name.textContent = entry.name;
+    name.title = entry.path;
+    name.className = "inventory-name";
+    if (name instanceof HTMLButtonElement) {
+      name.disabled = isScanning;
+      name.addEventListener("click", () => void zoomInto(state));
     }
+    const size = document.createElement("span");
+    size.className = "inventory-size";
+    size.textContent = entry.unreadable ? "Unavailable" : state.scanState === "pending" ? "—" : fmt(entry.size);
+    row.append(name, size);
+    if (entry.path) {
+      const reveal = document.createElement("button");
+      reveal.className = "reveal-btn";
+      reveal.textContent = "Reveal";
+      reveal.setAttribute("aria-label", `Reveal ${entry.name} in Finder`);
+      reveal.addEventListener("click", async () => {
+        try {
+          await invoke("reveal_in_finder", { path: entry.path });
+        } catch (error) {
+          const output = document.getElementById("output");
+          if (output) output.textContent = String(error);
+        }
+      });
+      row.append(reveal);
+    }
+    fragment.append(row);
   }
+  rows.replaceChildren(fragment);
+  rows.hidden = states.length === 0;
 }
 
-function updateBackButton() {
-  const pathDisplay = document.getElementById("current-path");
-  if (pathDisplay && viewStack.length > 0) {
-    pathDisplay.innerHTML = `<span style="cursor:pointer;opacity:0.7;margin-right:8px" onclick="window.goBack()">← Back</span> ${currentPath}`;
-  } else if (pathDisplay) {
-    pathDisplay.textContent = currentPath;
-  }
-}
-
-(window as unknown as { goBack: typeof goBack }).goBack = goBack;
-
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape" || e.key === "Backspace") {
-    e.preventDefault();
-    goBack();
-  }
-});
-
-// ============================================================================
-// Scanning - Streaming Progressive Display
-// ============================================================================
-
-async function cancelScan() {
-  if (!isScanning) return;
-  try {
-    await invoke("cancel_scan");
-  } catch (e) {
-    console.error("Error cancelling scan:", e);
-  }
-}
-
-async function rescanDisk() {
-  pathHistory = [];
-  viewStack = [];  // Reset zoom navigation
-  rootScanResult = [];
-  await scanDirectory("/");
-}
-
-// Directories to skip
-const SKIP_DIRS = new Set(['.Spotlight-V100', '.fseventsd', '.Trashes', '.vol', '.DocumentRevisions-V100']);
-
-// Map to track streaming entry states by name
-let streamingEntryMap: Map<string, EntryState> = new Map();
-
-// Streaming dir-scanned event payload type
 interface DirScannedPayload {
+  scan_id: number;
+  path: string;
   name: string;
   size: number;
   files: number;
-  dirs: number;
-  children: Array<{
-    name: string;
-    size: number;
-    is_dir: boolean;
-    file_count: number;
-  }>;
-  progress: number;
-  total_bytes: number;
-  throughput_gbps: number;
+  pending_hard_links: boolean;
+  unreadable: boolean;
+  children: TopologyNode[];
 }
 
-// Main scan function - streams blocks during scan with progressive size updates
+let streamingEntryMap = new Map<string, EntryState>();
+
 async function scanDirectory(path: string) {
+  if (isScanning) return;
+  const id = ++scanId;
   currentPath = path;
   isScanning = true;
-  scanStartTime = performance.now();
-
-  // Reset smoothing state
-  smoothedThroughput = 0;
-  lastBytes = 0;
-  lastTime = 0;
-
-  const output = document.getElementById("output");
-  const pathDisplay = document.getElementById("current-path");
-  const scanBtn = document.getElementById("scan-btn") as HTMLButtonElement;
-  const cancelBtn = document.getElementById("cancel-btn") as HTMLButtonElement;
-
-  if (scanBtn) scanBtn.disabled = true;
-  if (cancelBtn) cancelBtn.disabled = false;
-  if (pathDisplay) pathDisplay.textContent = path;
-  if (output) output.textContent = "Scanning disk...";
-
-  // Reset state
+  resultPage = 0;
+  scanStatus = "Scanning…";
+  smoothedThroughput = lastBytes = lastTime = 0;
+  progressState = { dirs: 0, files: 0, bytes: 0, currentPath: path };
   entryStates = [];
-  entryMap.clear();
-  gpuBlocks = [];
-  animatedBlocks = [];
   streamingEntryMap.clear();
-  progressState = { dirs: 0, files: 0, bytes: 0, currentPath: "" };
-
+  animatedBlocks = [];
+  const scan = document.getElementById("scan-btn") as HTMLButtonElement;
+  const disk = document.getElementById("disk-btn") as HTMLButtonElement;
+  const choose = document.getElementById("choose-btn") as HTMLButtonElement;
+  const mode = document.getElementById("metric") as HTMLSelectElement;
+  const cloud = document.querySelector<HTMLInputElement>("#include-cloud")!;
+  const cancel = document.getElementById("cancel-btn") as HTMLButtonElement;
+  scan.disabled = disk.disabled = choose.disabled = mode.disabled = cloud.disabled = true;
+  const includeCloud = cloud.checked;
   showProgress();
-
-  // Start animation loop
-  if (useCanvas2D) {
-    requestAnimationFrame(renderCanvas2D);
-  }
-
+  updateProgressDisplay();
+  showCurrentView();
   try {
-    console.log(`Starting streaming scan of ${path}`);
-
-    // PHASE 1: Get immediate directory listing to show placeholders
-    const immediateEntries = await invoke<ScanEntry[]>("list_dir", { path });
-    console.log(`Got ${immediateEntries.length} immediate entries`);
-
-    // Filter and create initial entry states with 'pending' status
-    const filtered = immediateEntries.filter(e => !SKIP_DIRS.has(e.name));
-
-    entryStates = filtered.map(entry => {
-      const state: EntryState = {
-        entry: {
-          path: entry.path,
-          name: entry.name,
-          size: entry.is_directory ? 1 : entry.size,  // Placeholder size for dirs
-          is_directory: entry.is_directory,
-          is_symlink: entry.is_symlink,
-          child_count: entry.child_count,
-        },
-        scanState: entry.is_directory ? 'pending' as const : 'complete' as const,
-        depth: 0,
-      };
-      // Track by name for streaming updates
-      streamingEntryMap.set(entry.name, state);
-      return state;
-    });
-
-    // Show initial blocks immediately
-    updateGpuBlocks();
-    updateStatsDisplay();
-
-    // PHASE 2: Use streaming scan - blocks update as each directory completes
-    console.log(`Starting streaming parallel scan`);
-
-    const result = await invoke<ScanResult>("scan_streaming", { path });
-
-    console.log(`Scan complete: ${result.total_size} bytes, ${result.total_dirs} dirs, ${result.total_files} files, ${result.scan_time_secs.toFixed(2)}s`);
-
-    // Convert final topology tree to EntryStates with N levels of nesting
-    entryStates = topologyToEntryStates(result.root, path, 0);
-
-    // Filter out system directories at root level
-    entryStates = entryStates.filter(s => !SKIP_DIRS.has(s.entry.name));
-
-    // Save root result for navigation
-    rootScanResult = entryStates;
-
-    // Update final progress state
-    progressState = {
-      dirs: result.total_dirs,
-      files: result.total_files,
-      bytes: result.total_size,
-      currentPath: path
-    };
-
-    // Final display update with animation
-    updateGpuBlocks();
-    updateStatsDisplay();
-    updateProgressDisplay();
-
-    // Check threshold
-    const coverage = diskInfo.used > 0 ? (result.total_size / diskInfo.used) : 0;
-    const thresholdMet = coverage >= CONFIG.MIN_COVERAGE_THRESHOLD;
-
-    const elapsed = result.scan_time_secs;
-    const throughput = result.throughput_gbps;
-
-    if (output) {
-      output.textContent = `${fmtNumber(entryStates.length)} items │ ${fmt(result.total_size)} │ ${elapsed.toFixed(1)}s │ ${throughput.toFixed(1)} GB/s${thresholdMet ? ' │ ✓ threshold met' : ''}`;
-    }
-
-    console.log(`Coverage: ${(coverage * 100).toFixed(1)}%, Threshold (${CONFIG.MIN_COVERAGE_THRESHOLD * 100}%): ${thresholdMet ? 'MET' : 'NOT MET'}`);
-
-  } catch (e) {
-    console.error("Scan error:", e);
-    if (output) output.textContent = "Error: " + String(e);
+    const [listing, capacity] = await Promise.all([
+      invoke<Entry[]>("list_dir", { path, includeCloud }),
+      invoke<[number, number, number]>("get_disk_info", { path }).catch(() => null),
+    ]);
+    diskInfo = capacity ? { total: capacity[0], free: capacity[2] } : { total: 0, free: 0 };
+    entryStates = listing.map((entry) => ({
+      entry: unshared && !entry.is_directory ? { ...entry, size: 0 } : entry,
+      scanState: entry.is_directory || unshared ? "pending" : "complete",
+      depth: 0,
+    }));
+    streamingEntryMap = new Map(entryStates.map((state) => [state.entry.path, state]));
+    showCurrentView();
+    const request = invoke<ScanResult>("scan_streaming", { path, unshared, includeCloud, scanId: id });
+    cancel.disabled = false;
+    const result = await request;
+    currentPath = result.root.path;
+    entryStates = topologyToEntryStates(result.root, 0);
+    const details = [
+      result.cancelled ? "Cancelled · partial results" : "Scan complete",
+      `${fmt(result.total_size)} ${unshared ? "unshared" : "allocated"}`,
+      `${result.scan_time_secs.toFixed(1)}s`,
+    ];
+    if (result.errors) details.push(`${fmtNumber(result.errors)} read or measurement errors`);
+    if (result.skipped_mounts) details.push(`${fmtNumber(result.skipped_mounts)} mount entries skipped`);
+    if (result.skipped_cloud_folders) details.push(`${fmtNumber(result.skipped_cloud_folders)} cloud folders skipped`);
+    scanStatus = details.join(" · ");
+  } catch (error) {
+    scanStatus = `Scan failed · ${String(error)}`;
   } finally {
     isScanning = false;
+    scan.disabled = disk.disabled = choose.disabled = mode.disabled = cloud.disabled = false;
+    cancel.disabled = true;
     hideProgress();
-    if (scanBtn) scanBtn.disabled = false;
-    if (cancelBtn) cancelBtn.disabled = true;
-
-    // Keep rendering for smooth animation completion
-    if (useCanvas2D) {
-      requestAnimationFrame(renderCanvas2D);
-    }
+    showCurrentView();
   }
 }
-
-// ============================================================================
-// Event Listeners
-// ============================================================================
-
-let lastProgressUpdate = 0;
-const PROGRESS_THROTTLE_MS = CONFIG.PROGRESS_UPDATE_INTERVAL_MS;
 
 async function setupProgressListener() {
-  // Listen for scan-progress events (stats updates)
-  await listen<ProgressPayload>("scan-progress", (event) => {
-    const now = performance.now();
-    if (now - lastProgressUpdate < PROGRESS_THROTTLE_MS) return;
-    lastProgressUpdate = now;
-
+  await listen<{scan_id: number; progress: ProgressPayload}>("scan-progress", ({ payload }) => {
+    if (!isScanning || payload.scan_id !== scanId) return;
+    const {progress} = payload;
     progressState = {
-      dirs: event.payload.dirs,
-      files: event.payload.files,
-      bytes: event.payload.bytes,
-      currentPath: event.payload.current || "",
+      dirs: progress.dirs_scanned,
+      files: progress.files_found,
+      bytes: progress.bytes_found,
+      currentPath: progress.current_path,
     };
-
-    requestAnimationFrame(() => {
-      updateProgressDisplay();
-      updateStatsDisplay();
-      if (useCanvas2D) renderCanvas2D();
-    });
+    updateProgressDisplay();
+    updateStatsDisplay();
   });
-
-  // Listen for dir-scanned events (streaming block updates)
-  await listen<DirScannedPayload>("dir-scanned", (event) => {
-    const { name, size, files, dirs, children, progress, total_bytes, throughput_gbps } = event.payload;
-
-    // Find and update the entry in our current states
-    const existingState = streamingEntryMap.get(name);
-
-    if (existingState) {
-      // Update size with real scanned value
-      existingState.entry.size = size;
-      existingState.entry.child_count = files + dirs;
-      existingState.scanState = 'complete';
-
-      // Add children for nested display
-      if (children && children.length > 0) {
-        existingState.children = children.map(child => ({
-          entry: {
-            path: `${existingState.entry.path}/${child.name}`,
-            name: child.name,
-            size: child.size,
-            is_directory: child.is_dir,
-            is_symlink: false,
-            child_count: child.is_dir ? child.file_count : undefined,
-          },
-          scanState: 'complete' as const,
-          depth: 1,
-        }));
-      }
-
-      // Update progress state
-      progressState = {
-        dirs: dirs,
-        files: files,
-        bytes: total_bytes,
-        currentPath: name,
-      };
-
-      // Recalculate smoothed throughput
-      smoothedThroughput = CONFIG.THROUGHPUT_SMOOTHING * smoothedThroughput +
-                           (1 - CONFIG.THROUGHPUT_SMOOTHING) * throughput_gbps;
-
-      // Trigger visual update - blocks will animate to new positions based on updated sizes
+  await listen<DirScannedPayload>("dir-scanned", ({ payload }) => {
+    if (!isScanning || payload.scan_id !== scanId) return;
+    let state = streamingEntryMap.get(payload.path);
+    if (!state) {
+      state = { entry: { path: payload.path, name: payload.name, size: 0, is_directory: true, is_symlink: false }, scanState: "pending", depth: 0 };
+      streamingEntryMap.set(payload.path, state);
+      entryStates.push(state);
+    }
+    state.entry.size = payload.size;
+    state.entry.unreadable = payload.unreadable;
+    state.entry.child_count = payload.files;
+    state.scanState = payload.pending_hard_links ? "scanning" : "complete";
+    state.children = topologyToEntryStates({ ...payload, path: state.entry.path, is_aggregated: false, is_dir: true, file_count: payload.files }, 1);
+    if (!resultsFramePending) {
+      resultsFramePending = true;
       requestAnimationFrame(() => {
-        updateGpuBlocks();
-        updateProgressDisplay();
-        updateStatsDisplay();
-        if (useCanvas2D) renderCanvas2D();
+        resultsFramePending = false;
+        if (!isScanning || payload.scan_id !== scanId) return;
+        updateTreemap();
+        updateInventoryList();
       });
-
-      console.log(`Streamed: ${name} = ${fmt(size)} (${Math.round(progress * 100)}% complete)`);
     }
   });
 }
 
-// ============================================================================
-// Initialization
-// ============================================================================
+let resultsFramePending = false;
 
 document.addEventListener("DOMContentLoaded", async () => {
-  const output = document.getElementById("output");
-  const stats = document.getElementById("stats");
-  const scanBtn = document.getElementById("scan-btn");
-  const cancelBtn = document.getElementById("cancel-btn");
-
-  if (!output || !stats) {
-    document.body.innerHTML = "<h1 style='color:red;padding:20px'>ERROR: DOM elements not found</h1>";
-    return;
+  const output = document.getElementById("output")!;
+  const mode = document.getElementById("metric") as HTMLSelectElement;
+  const filter = document.querySelector<HTMLInputElement>("#filter")!;
+  document.getElementById("scan-btn")?.addEventListener("click", () => void scanDirectory(currentPath));
+  document.getElementById("disk-btn")?.addEventListener("click", () => {
+    viewStack = [];
+    filter.value = "";
+    void scanDirectory("/");
+  });
+  document.getElementById("choose-btn")?.addEventListener("click", async () => {
+    try {
+      const path = await open({ directory: true, multiple: false });
+      if (typeof path === "string" && !isScanning) {
+        viewStack = [];
+        filter.value = "";
+        await scanDirectory(path);
+      }
+    } catch (error) {
+      output.textContent = String(error);
+    }
+  });
+  document.getElementById("cancel-btn")?.addEventListener("click", async (event) => {
+    const button = event.currentTarget as HTMLButtonElement;
+    button.disabled = true;
+    try {
+      if (!(await invoke<boolean>("cancel_scan", { scanId })) && isScanning) button.disabled = false;
+    } catch (error) {
+      output.textContent = String(error);
+    }
+  });
+  document.getElementById("back-btn")?.addEventListener("click", goBack);
+  filter.addEventListener("input", () => {
+    resultPage = 0;
+    updateInventoryList();
+  });
+  for (const [id, step] of [["results-prev", -1], ["results-next", 1]] as const) {
+    document.getElementById(id)?.addEventListener("click", () => {
+      resultPage += step;
+      updateInventoryList();
+      document.getElementById("inventory-rows")!.scrollTop = 0;
+    });
   }
-
-  if (scanBtn) scanBtn.addEventListener("click", rescanDisk);
-  if (cancelBtn) {
-    cancelBtn.addEventListener("click", cancelScan);
-    (cancelBtn as HTMLButtonElement).disabled = true;
-  }
-
-  window.addEventListener("resize", handleResize);
-
-  output.textContent = "Initializing...";
-  stats.textContent = "Getting disk info...";
-
-  // Get disk info
+  mode.addEventListener("change", () => {
+    unshared = mode.value === "unshared";
+    viewStack = [];
+    void scanDirectory(currentPath);
+  });
+  document.getElementById("include-cloud")?.addEventListener("change", () => {
+    viewStack = [];
+    void scanDirectory(currentPath);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !isScanning) goBack();
+  });
   try {
-    const [total, used, free] = await invoke<[number, number, number]>("get_disk_info");
-    diskInfo = { total, used, free };
-    console.log("Disk info:", fmt(total), "total,", fmt(used), "used,", fmt(free), "free");
-    stats.textContent = `💾 ${fmt(used)} / ${fmt(total)} (${Math.round(used/total*100)}% used)`;
-  } catch (e) {
-    console.warn("Failed to get disk info:", e);
-  }
-
-  const gpuOk = await initGpu();
-  if (!gpuOk) {
-    output.textContent = "Renderer not available";
-    return;
-  }
-
-  await setupProgressListener();
-
-  // Start full disk scan
-  try {
-    output.textContent = "Scanning entire disk (parallel hierarchical)...";
-    console.log("Starting full disk scan from /");
+    if (!initCanvas()) output.textContent = "Treemap renderer unavailable";
+    await setupProgressListener();
     await scanDirectory("/");
-  } catch (e) {
-    console.error("Scan error:", e);
-    output.textContent = "Error: " + String(e);
+  } catch (error) {
+    output.textContent = `Could not start DiskInventoryY · ${String(error)}`;
   }
 });

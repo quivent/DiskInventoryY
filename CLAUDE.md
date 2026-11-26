@@ -8,12 +8,7 @@ DiskInventoryY is a high-performance disk space analyzer for macOS. The defining
 
 ## Core Performance Technology
 
-This project uses the custom `getattrlistbulk` Rust crate (at `~/crates/getattrlistbulk-rs`) which wraps the macOS `getattrlistbulk()` system call. This reduces syscalls from O(n) to O(n/batch_size):
-
-```
-Traditional: opendir() → readdir() × N → stat() × N → closedir()  (~20,000 syscalls for 10K files)
-Our approach: open() → getattrlistbulk() × ceil(N/batch) → close()  (~12 syscalls for 10K files)
-```
+The desktop and CLI share the Rust scanner under `src-tauri/scanner`. Rayon work stealing limits the worker count while scans process different branches of the directory tree. Allocated mode uses file block counts. The APFS unshared mode additionally reads the file’s private-size attribute using `getattrlist`.
 
 ## Development Priorities
 
@@ -21,7 +16,7 @@ Our approach: open() → getattrlistbulk() × ceil(N/batch) → close()  (~12 sy
 
 2. **Show results immediately** - Users should see meaningful data within 2 seconds. Streaming results over batched results always.
 
-3. **Native macOS** - This is a platform-specific tool. Use macOS APIs directly (getattrlistbulk) rather than cross-platform abstractions.
+3. **Native macOS** - This is a platform-specific tool. Use macOS APIs directly when the measurement requires them.
 
 4. **Minimal dependencies** - Fewer dependencies means faster builds and smaller binaries. Prefer standard library solutions.
 
@@ -39,7 +34,6 @@ Our approach: open() → getattrlistbulk() × ceil(N/batch) → close()  (~12 sy
 - Scanner runs on background threads, UI updates via Tauri events
 - No blocking file operations on main thread
 - Memory usage must remain bounded regardless of filesystem size
-- Cache invalidation based on directory modification timestamps
 
 ## When Implementing Features
 
@@ -48,34 +42,26 @@ Our approach: open() → getattrlistbulk() × ceil(N/batch) → close()  (~12 sy
 3. Test with large directories (100,000+ files)
 4. Verify UI remains responsive during operations
 
-## File Structure
+## Repository layout
 
 ```
 DiskInventoryY/
 ├── src-tauri/
 │   ├── Cargo.toml
-│   └── src/
-│       ├── main.rs           # Tauri application entry
-│       ├── lib.rs            # Library exports
-│       ├── scanner.rs        # Core scanning engine (uses getattrlistbulk)
-│       ├── priority.rs       # Priority heuristics for smart scanning
-│       ├── types.rs          # Core data structures
-│       └── cache.rs          # Size caching system
-├── src/
-│   ├── index.html
-│   ├── main.ts               # Frontend entry
-│   └── styles.css
-├── tests/
-│   ├── integration_tests.rs
-│   └── performance_tests.rs
-└── Documentation/
-    └── *.md
+│   ├── scanner/src/scanner.rs # Shared traversal and filesystem accounting
+│   ├── src/lib.rs             # Tauri commands and scan events
+│   ├── src/cli.rs             # diy command line
+│   └── tests/scanning.rs      # Filesystem and CLI regression tests
+└── src/
+    ├── index.html
+    ├── main.ts               # Desktop view and canvas rendering
+    └── styles.css
 ```
 
 ## Common Tasks
 
 ### Adding a new priority heuristic
-Modify `src-tauri/src/priority.rs`. Add pattern matching rule and assign priority weight. Run benchmark suite to verify no regression.
+Update directory ordering in `src-tauri/scanner/src/scanner.rs` and compare scan timings and results on the same directories.
 
 ### Optimizing scan speed
 Profile with Instruments or `cargo flamegraph`, identify hotspots, focus on reducing syscall count and memory allocations in tight loops.
@@ -92,32 +78,21 @@ Ensure feature works with incomplete data (scan in progress). Handle Tauri event
 
 ## Debugging Tips
 
-- Use `DISK_INVENTORY_DEBUG=1` environment variable for verbose logging
-- Cache stored in `~/Library/Caches/DiskInventoryY/`
+- Use `diy scan --json` to inspect scan totals and coverage counters.
 - Use `cargo flamegraph` for CPU profiling
 
 ## Build Commands
 
-```bash
-# Development build
-cd src-tauri && cargo build
-
-# Release build
-cd src-tauri && cargo build --release
-
-# Run tests
-cd src-tauri && cargo test
-
-# Run the app in development
-cargo tauri dev
-
-# Build distributable
-cargo tauri build
+```sh
+npm ci
+npm run build
+cargo test --release --locked --manifest-path src-tauri/Cargo.toml
+npm run tauri build -- --bundles app
 ```
 
 ## Key Dependencies
 
-- `getattrlistbulk` - Custom crate for bulk macOS metadata (path dependency)
+- `disk_scanner` - In-tree scanner shared by the desktop and CLI
 - `tauri` - Native app framework
 - `serde` - Serialization for Tauri IPC
 - `tokio` - Async runtime for non-blocking scanning

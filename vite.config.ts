@@ -17,6 +17,7 @@ export default defineConfig({
     minify: !process.env.TAURI_DEBUG ? "esbuild" : false,
     sourcemap: !!process.env.TAURI_DEBUG,
     outDir: "../dist",
+    emptyOutDir: true,
   },
   // Make sure the index.html is properly resolved
   root: "src",

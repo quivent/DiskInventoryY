@@ -10,7 +10,7 @@
 
 **DiskInventoryY**
 
-*A blazingly fast disk space analyzer for macOS that shows you what's eating your storage in seconds, not minutes.*
+*A disk space analyzer for macOS with live results and APFS-aware measurements.*
 
 [![macOS](https://img.shields.io/badge/macOS-000000?style=for-the-badge&logo=apple&logoColor=white)](#)
 [![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white)](#)
@@ -23,10 +23,8 @@
 
 ## 📋 Table of Contents
 - [🎯 Overview](#-overview)
-- [⚡ Performance](#-performance)
-- [✨ Features](#-features)
-- [📦 Quick Start](#-quick-start)
-- [🔧 Tech Stack](#-tech-stack)
+- [📦 Build and run](#-build-and-run)
+- [Verification and performance](#verification-and-performance)
 - [🤝 Contributing](#-contributing)
 - [📄 License](#-license)
 
@@ -34,124 +32,68 @@
 
 ## 🎯 Overview
 
-DiskInventoryY scans your disk intelligently, surfacing the biggest space consumers almost immediately. Instead of methodically crawling every file before showing anything, it prioritizes likely bloat locations and streams results in real-time.
+DiskInventoryY scans a volume or folder on macOS and updates the treemap as top-level folders finish. Browse or filter the full immediate listing, open a folder to inspect its contents, or reveal an item in Finder. Cancel a scan to inspect the partial results.
 
----
+### Reading the measurements
 
-## ⚡ Performance
+| Measurement | What it counts |
+|---|---|
+| **Allocated** | File blocks reported by the filesystem. Sparse files contribute their allocated blocks. Each hard-linked file is counted once, under its first path in sorted order within the scan. APFS clones can contribute the same blocks to more than one entry. |
+| **APFS unshared** | File blocks that APFS reports as exclusive to each file. Shared blocks are excluded. If you delete several files together, the last reference to a shared block can free additional space. |
+| **Free** | Available capacity reported by the selected filesystem. |
 
-### Why It's Fast
+On macOS, the disk scan starts at the writable Data volume. Folder scans stay on the selected filesystem. The app and CLI report inaccessible items, measurement errors, and mount boundaries. Ancestor scans skip iCloud Drive and other File Provider roots in user Libraries by default because enumerating remote entries can take much longer than reading local metadata. The results report the skipped folders. Select one directly or use **Include cloud folders** in the app or `--include-cloud` with `diy scan` and `diy top` to include them.
 
-The secret is using macOS's `getattrlistbulk()` syscall instead of the traditional approach:
+## 📦 Build and run
 
-| Approach | Syscall Pattern | Complexity | 10K Files |
-|----------|-----------------|------------|-----------|
-| **Traditional POSIX** | `readdir()` + `stat()` per file | `O(n)` | ~20,000 syscalls |
-| **Swift FileManager** | Uses POSIX internally | `O(n)` | ~10,000-20,000 syscalls |
-| **DiskInventoryY** | `getattrlistbulk()` bulk metadata | `O(n/batch)` | **~12 syscalls** |
+Use macOS 14 or newer, Xcode Command Line Tools, Node.js 20 or newer, and a current stable Rust toolchain. The scanner is included in this checkout.
 
-```
-Traditional:  opendir() → [readdir() + stat()] × N → closedir()  = ~20,000 syscalls
-Our approach: open() → getattrlistbulk() × ceil(N/800) → close() = ~12 syscalls
-```
+Install dependencies and start the desktop app in development mode.
 
-### Benchmarks (10,000 files)
-
-Run the benchmark yourself:
-
-```bash
-cargo bench --bench compare  # in getattrlistbulk crate
+```sh
+npm ci
+npm run tauri dev
 ```
 
-Example output (Apple Silicon SSD):
+To package a local macOS app, run this from the checkout.
 
-| Method | Avg Time | Syscalls | Speedup |
-|--------|----------|----------|---------|
-| `std::fs` + `metadata()` | ~19ms | ~20,000 | baseline |
-| **`getattrlistbulk`** | **~5ms** | **~12** | **~4x** |
-
-**~1,600x fewer syscalls → ~4x faster** (on NVMe SSD)
-
-> [!TIP]
-> On slower storage (HDD, network drives), expect 10-50x speedup as I/O latency dominates.
-
-<details>
-<summary>It's Not About Rust vs Swift</summary>
-
-The performance win comes from the **syscall choice**, not the language:
-
-```swift
-// Swift CAN use getattrlistbulk - Apple just doesn't in FileManager
-import Darwin
-let result = getattrlistbulk(fd, &attrList, buffer, bufferSize, options)
+```sh
+npm run tauri build -- --bundles app
 ```
 
-Apple provides `getattrlistbulk` as a C API but doesn't expose it through Swift's `FileManager`. We use the [`getattrlistbulk`](https://github.com/...) Rust crate to access this optimized path.
-</details>
+The local app bundle is `src-tauri/target/release/bundle/macos/DiskInventoryY.app`. Grant the app Full Disk Access in System Settings if you want it to scan protected folders. Terminal needs its own access for CLI scans.
 
----
+### Command line
 
-## ✨ Features
-
-- **Instant Results**: See major space hogs within seconds of starting a scan
-- **Smart Prioritization**: Scans high-impact directories first (caches, build artifacts, downloads)
-- **Live Updates**: Results stream in as scanning progresses
-- **Cancellable**: Stop scans at any time
-- **Native macOS**: Uses platform-specific APIs for maximum performance
-
----
-
-## 📦 Quick Start
-
-> [!IMPORTANT]
-> **Requirements**:
-> - **macOS 10.15+** (Catalina or later)
-> - **Node.js 18+**
-> - **Rust 1.70+**
-
-```bash
-# Clone the repository
-git clone https://github.com/yourusername/DiskInventoryY.git
-cd DiskInventoryY
-
-# Install dependencies
-npm install
-
-# Development mode
-cargo tauri dev
-
-# Production build
-cargo tauri build
+```sh
+npm run build
+cargo build --locked --release --manifest-path src-tauri/Cargo.toml --bin diy
+diy=src-tauri/target/release/diy
+"$diy" scan ~/Downloads --dirs-only
+"$diy" scan ~/Library/Caches --unshared --json
+"$diy" top ~ --count 15 --depth 3
+"$diy" watch ~/Downloads --interval 5
 ```
 
-The built app will be in `src-tauri/target/release/bundle/`.
+`scan` displays immediate children by default. `--depth` controls which levels appear in the output while folder totals include their descendants. `--all` removes the row limit. `tree` opens interactive navigation in a terminal, and `watch` rescans when the selected folder changes. Press Ctrl-C to interrupt a CLI scan.
 
----
+## Verification and performance
 
-## 🔧 Tech Stack
-
-- **Backend**: Rust + Tauri 2.0
-- **Frontend**: TypeScript + Vite
-- **Key Dependency**: `getattrlistbulk` crate for bulk macOS metadata
-
-<details>
-<summary>Project Structure</summary>
-
+```sh
+npm run build
+cargo test --release --locked --manifest-path src-tauri/Cargo.toml
 ```
-DiskInventoryY/
-├── src/                  # Frontend (TypeScript)
-│   ├── main.ts          # Event handling, UI updates
-│   ├── index.html       # App shell
-│   └── styles.css       # Styling
-├── src-tauri/           # Backend (Rust)
-│   └── src/
-│       ├── lib.rs       # Tauri commands (start_scan, cancel_scan)
-│       └── types.rs     # Data structures, priority rules
-└── package.json
-```
-</details>
 
----
+Local verification on an Apple Silicon Mac running macOS 15.7.5 produced these results. Scan times vary with the filesystem, its cache, and the selected measurement.
+
+| Check | Result |
+|---|---|
+| Desktop Data-volume scans from three fresh launches | Completed in 27.8, 28.9, and 38.9 seconds, with cloud-provider folders skipped and scan coverage reported in the window |
+| Three CLI scans of a 550,644-file directory | Identical byte totals and directory breakdowns |
+| Top 10 results in a 100,000-file fixture | Peak resident memory decreased from 41.8 MiB to 4.6 MiB, with identical rankings and totals |
+| Automated tests | 21 passed, covering APFS clones, hard links, sparse files, filtering, cancellation, closed output pipes, and cloud-root detection |
+
+The desktop uses Tauri and Canvas 2D. The [scanner](src-tauri/scanner) uses Rust and Rayon for bounded parallel traversal, plus macOS filesystem APIs for capacity and APFS unshared size.
 
 ## 🤝 Contributing
 
@@ -161,4 +103,4 @@ Contributions welcome! See [CLAUDE.md](CLAUDE.md) for development guidelines.
 
 ## 📄 License
 
-MIT License - See LICENSE file for details.
+MIT License. The bundled scanner includes its [upstream license notice](src-tauri/scanner/LICENSE).

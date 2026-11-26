@@ -8,14 +8,12 @@
   </head>
   <body>
     <div id="app">
-      <!-- Progress bar at very top -->
       <div id="progress-container" class="progress-container-top hidden">
         <div class="progress-bar-top-bg">
-          <div id="progress-bar" class="progress-bar-top"></div>
+          <div class="progress-bar-top scanning-indicator"></div>
         </div>
         <div class="progress-info">
-          <span id="progress-percent" class="progress-percent-large">0%</span>
-          <span id="progress-label" class="progress-label">Scanning disk...</span>
+          <span id="progress-label" class="progress-label">Scanning…</span>
           <span id="progress-detail" class="progress-detail-inline"></span>
         </div>
       </div>
@@ -24,19 +22,30 @@
         <div class="header-row">
           <div class="title-section">
             <h1>DiskInventoryY</h1>
-            <p class="subtitle">High-Performance Disk Space Analyzer</p>
           </div>
           <div class="controls">
-            <button id="scan-btn" type="button">Rescan Disk</button>
-            <button id="cancel-btn" type="button">Cancel</button>
+            <select id="metric" aria-label="Size measurement" title="Allocated totals may count shared blocks more than once. APFS unshared sizes exclude shared blocks.">
+              <option value="allocated">Allocated</option>
+              <option value="unshared">APFS unshared</option>
+            </select>
+            <label class="cloud-option" title="Include iCloud Drive and other File Provider folders. These folders can take longer to enumerate.">
+              <input id="include-cloud" type="checkbox" /> Include cloud folders
+            </label>
+            <button id="disk-btn" type="button">Scan Disk</button>
+            <button id="choose-btn" type="button">Choose Folder…</button>
+            <button id="scan-btn" type="button" disabled>Rescan</button>
+            <button id="cancel-btn" type="button" disabled>Cancel</button>
           </div>
         </div>
         <div id="stats" class="stats">Starting up...</div>
       </header>
 
       <main>
-        <div id="current-path" class="current-path"></div>
-        <div id="output" class="output"></div>
+        <div class="path-row">
+          <button id="back-btn" type="button" disabled>Back</button>
+          <div id="current-path" class="current-path"></div>
+        </div>
+        <div id="output" class="output" role="status"></div>
 
         <div class="legend">
           <span class="legend-item"><span class="legend-dot" style="background:#8cc0eb"></span>&lt;1MB</span>
@@ -46,7 +55,16 @@
           <span class="legend-item"><span class="legend-dot" style="background:#0f2e73"></span>10GB+</span>
         </div>
 
-        <canvas id="treemap-canvas" class="treemap-canvas"></canvas>
+        <canvas id="treemap-canvas" class="treemap-canvas" aria-hidden="true"></canvas>
+        <section class="inventory" aria-label="Scan results">
+          <input id="filter" type="search" aria-label="Filter current folder results" placeholder="Filter current results" />
+          <ul id="inventory-rows" hidden></ul>
+          <nav id="result-pager" aria-label="Result pages" hidden>
+            <button id="results-prev" type="button">Previous</button>
+            <span id="result-range" aria-live="polite"></span>
+            <button id="results-next" type="button">Next</button>
+          </nav>
+        </section>
         <div id="tooltip" class="tooltip"></div>
       </main>
     </div>

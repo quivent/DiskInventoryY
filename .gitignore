@@ -28,4 +28,3 @@ npm-debug.log*
 
 # Tauri generated
 src-tauri/gen/
-src-tauri/Cargo.lock

@@ -470,3 +470,122 @@ button:disabled {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(255, 255, 255, 0.3);
 }
+
+.controls {
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.controls button, .path-row button {
+  padding: 7px 12px;
+}
+
+.cloud-option {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+#metric, #filter, .path-row button, #disk-btn, #choose-btn {
+  padding: 7px 10px;
+  color: var(--text-primary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 13px;
+}
+
+.path-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.path-row .current-path {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.treemap-canvas {
+  flex: 1 0 245px;
+  min-height: 245px;
+}
+
+.inventory {
+  flex-shrink: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+#inventory-rows {
+  max-height: 26vh;
+  overflow-y: auto;
+  margin-top: 7px;
+  list-style: none;
+}
+
+#inventory-rows li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 95px 58px;
+  align-items: center;
+  gap: 12px;
+  padding: 5px 2px;
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.inventory-name {
+  justify-self: start;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#inventory-rows button {
+  padding: 3px 5px;
+  color: #9dccff;
+  background: transparent;
+  text-align: left;
+}
+
+#inventory-rows button:hover:not(:disabled) {
+  background: var(--bg-secondary);
+}
+
+.inventory-size {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+#result-pager:not([hidden]) {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+  padding-top: 8px;
+  font-size: 12px;
+}
+
+#result-pager button {
+  padding: 5px 8px;
+  color: var(--text-primary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border);
+}
+
+.scanning-indicator {
+  width: 100%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scanning-indicator::after { animation: none; }
+}
