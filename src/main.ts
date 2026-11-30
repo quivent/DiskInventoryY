@@ -1,38 +1,37 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { TreemapBlock, calculateTreemapLayout } from "./gpu-treemap";
+import { createTreemap } from "./treemap";
 
-// ============================================================================
-// Types
-// ============================================================================
+type Scope = "all" | "artifacts";
+type Metric = "allocated" | "unshared";
 
 interface Entry {
   path: string;
   name: string;
   size: number;
   is_directory: boolean;
-  is_symlink: boolean;
   unreadable?: boolean;
-  child_count?: number;
 }
 
 interface TopologyNode {
-  name: string;
   path: string;
-  is_aggregated: boolean;
-  unreadable: boolean;
+  name: string;
   size: number;
   is_dir: boolean;
-  file_count: number;
+  is_aggregated: boolean;
+  unreadable: boolean;
   children: TopologyNode[];
+}
+
+interface Item extends Entry {
+  pending: boolean;
+  children?: Item[];
 }
 
 interface ScanResult {
   root: TopologyNode;
   total_size: number;
-  total_files: number;
-  total_dirs: number;
   scan_time_secs: number;
   errors: number;
   skipped_mounts: number;
@@ -40,1076 +39,570 @@ interface ScanResult {
   cancelled: boolean;
 }
 
-interface EntryState {
-  entry: Entry;
-  scanState: 'pending' | 'scanning' | 'complete';
-  children?: EntryState[];  // Nested children for hierarchical view
-  depth: number;
+interface DirectoryEvent extends Omit<TopologyNode, "is_dir" | "is_aggregated"> {
+  scan_id: number;
+  pending_hard_links: boolean;
 }
 
-interface ProgressPayload {
-  dirs_scanned: number;
-  files_found: number;
-  bytes_found: number;
-  current_path: string;
+interface ProgressEvent {
+  scan_id: number;
+  progress: { dirs_scanned: number; bytes_found: number; current_path: string };
 }
 
-// ============================================================================
-// Configuration
-// ============================================================================
-
-const CONFIG = {
-  // Scan settings
-  MAX_NESTED_DEPTH: 4,           // N layers deep for visualization
-
-  // Visual settings
-  MAX_CHILDREN_PER_LEVEL: 20,    // Max items per hierarchy level
-  MIN_BLOCK_SIZE_PX: 40,         // Minimum block size to show children
-
-  // Performance settings
-  MAX_OVERVIEW_BLOCKS: 96,
-  RESULTS_PER_PAGE: 120,
-  ANIMATION_SPEED: 0.12,
-
-  // Smoothing for stable metrics
-  THROUGHPUT_SMOOTHING: 0.9,     // Exponential moving average factor
-};
-
-// ============================================================================
-// State
-// ============================================================================
-
-let currentPath = "";
-let isScanning = false;
-let scanId = 0;
-let resultPage = 0;
-let unshared = false;
-let scanStatus = "";
-let entryStates: EntryState[] = [];
-
-// View stack for zoom navigation (no rescan needed)
-interface ViewState {
+interface View {
   path: string;
-  entries: EntryState[];
+  scope: Scope;
+  items: Item[];
   status: string;
   query: string;
   page: number;
 }
-let viewStack: ViewState[] = [];
 
-// Disk info (total, used, free)
-let diskInfo = {
-  total: 0,
-  free: 0,
+const PAGE_SIZE = 120;
+const MAP_LIMIT = 96;
+const number = new Intl.NumberFormat();
+const diskRoot = "/System/Volumes/Data";
+
+function element<T extends HTMLElement>(id: string): T {
+  return document.getElementById(id) as T;
+}
+
+const ui = {
+  output: element("output"),
+  capacity: element("disk-free"),
+  total: element("disk-total"),
+  meter: element<HTMLMeterElement>("disk-meter"),
+  path: element("current-path"),
+  progress: element("progress"),
+  progressDetail: element("progress-detail"),
+  mapEmpty: element("map-empty"),
+  mapLegend: element("map-legend"),
+  mapTitle: element("map-title"),
+  mapDescription: element("map-description"),
+  scope: element<HTMLSelectElement>("scan-scope"),
+  metric: element<HTMLSelectElement>("metric"),
+  cloud: element<HTMLInputElement>("include-cloud"),
+  choose: element<HTMLButtonElement>("choose-btn"),
+  disk: element<HTMLButtonElement>("disk-btn"),
+  stop: element<HTMLButtonElement>("cancel-btn"),
+  rescan: element<HTMLButtonElement>("rescan-btn"),
+  back: element<HTMLButtonElement>("back-btn"),
+  filter: element<HTMLInputElement>("filter"),
+  clear: element<HTMLButtonElement>("filter-clear"),
+  range: element("result-range"),
+  rows: element<HTMLUListElement>("inventory-rows"),
+  pager: element("result-pager"),
+  prev: element<HTMLButtonElement>("results-prev"),
+  next: element<HTMLButtonElement>("results-next"),
+  tooltip: element("tooltip"),
+  tooltipName: element("tooltip-name"),
+  tooltipSize: element("tooltip-size"),
+  tooltipPath: element("tooltip-path"),
+  itemDialog: element<HTMLDialogElement>("item-actions"),
+  accessDialog: element<HTMLDialogElement>("scan-access"),
+  itemTitle: element("item-title"),
+  itemPath: element("item-path"),
+  trash: element<HTMLButtonElement>("trash-btn"),
 };
 
-// Progress state (updated from events)
-let progressState = {
-  dirs: 0,
-  files: 0,
-  bytes: 0,
-  currentPath: "",
-};
-
-// Smoothed metrics for stable display
-let smoothedThroughput = 0;
-let lastBytes = 0;
-let lastTime = 0;
-
-let gpuBlocks: TreemapBlock[] = [];
-let entryMap: Map<number, EntryState> = new Map();
-
-// Canvas 2D fallback
-let canvas2d: CanvasRenderingContext2D | null = null;
-
-
-// Nested block tracking for tooltips
-interface NestedBlock {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  state: EntryState;
-  parentName: string;
-}
-let nestedBlocks: NestedBlock[] = [];
-
-// ============================================================================
-// Formatting Utilities
-// ============================================================================
-
-function fmt(bytes: number): string {
-  if (bytes < 1024) return bytes + " B";
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KiB";
-  if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + " MiB";
-  return (bytes / 1024 / 1024 / 1024).toFixed(2) + " GiB";
+function setting(key: string): string | null {
+  try { return localStorage.getItem(key); } catch { return null; }
 }
 
-function fmtNumber(n: number): string {
-  return n.toLocaleString();
+function saveSetting(key: string, value: string) {
+  try { localStorage.setItem(key, value); } catch { /* Preferences are optional. */ }
 }
 
-function calculateSmoothedThroughput(currentBytes: number, currentTime: number): number {
-  if (lastTime === 0) {
-    lastBytes = currentBytes;
-    lastTime = currentTime;
-    return 0;
-  }
+const scopePreference = "scan-scope";
+const metricPreference = "size-metric";
+const preferredScope = setting(scopePreference) === "artifacts" ? "artifacts" : "all";
+ui.scope.value = preferredScope;
+ui.metric.value = setting(metricPreference) === "unshared" ? "unshared" : "allocated";
 
-  const deltaBytes = currentBytes - lastBytes;
-  const deltaTime = (currentTime - lastTime) / 1000; // seconds
+let view: View | undefined;
+let history: View[] = [];
+let scanId = 0;
+let scanning = false;
+let choosing = false;
+let trashing = false;
+let renderPending = false;
+let capacityRequest = 0;
+let itemInDialog: Item | undefined;
+const streaming = new Map<string, Item>();
 
-  if (deltaTime > 0) {
-    const instantThroughput = deltaBytes / deltaTime / 1e9; // GB/s
-    smoothedThroughput = CONFIG.THROUGHPUT_SMOOTHING * smoothedThroughput +
-                         (1 - CONFIG.THROUGHPUT_SMOOTHING) * instantThroughput;
-  }
-
-  lastBytes = currentBytes;
-  lastTime = currentTime;
-
-  return smoothedThroughput;
+function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  const exponent = Math.min(4, Math.floor(Math.log2(bytes) / 10));
+  const formatted = bytes / 1024 ** exponent;
+  return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: exponent >= 3 ? 2 : 1 }).format(formatted)} ${["B", "KiB", "MiB", "GiB", "TiB"][exponent]}`;
 }
 
-// ============================================================================
-// UI Updates
-// ============================================================================
-
-function updateStatsDisplay() {
-  const stats = document.getElementById("stats");
-  if (!stats) return;
-  const viewSize = entryStates.reduce((sum, state) => sum + state.entry.size, 0);
-  const measured = isScanning ? progressState.bytes : viewSize;
-  const metric = unshared ? "unshared" : "allocated";
-  const disk = diskInfo.total > 0 ? `${fmt(diskInfo.free)} free of ${fmt(diskInfo.total)}` : "";
-  const detail = isScanning
-    ? `${fmtNumber(progressState.dirs)} folders · ${fmtNumber(progressState.files)} files · ${calculateSmoothedThroughput(measured, performance.now()).toFixed(1)} GB/s`
-    : `${fmtNumber(entryStates.length)} items shown`;
-  stats.textContent = [disk, `${fmt(measured)} ${metric}`, detail].filter(Boolean).join("  ·  ");
+function sizeLabel(item: Item): string {
+  return item.unreadable ? "Unavailable" : item.pending ? "Measuring…" : formatSize(item.size);
 }
 
-function showProgress() {
-  const container = document.getElementById("progress-container");
-  if (container) container.classList.remove("hidden");
+function displayPath(path: string): string {
+  if (path === "/" || path === diskRoot) return "Startup Disk";
+  return path.startsWith(diskRoot + "/") ? path.slice(diskRoot.length) : path;
 }
 
-function hideProgress() {
-  const container = document.getElementById("progress-container");
-  if (container) container.classList.add("hidden");
+function showTooltip(item: Item | undefined, event: MouseEvent) {
+  ui.tooltip.hidden = !item;
+  if (!item) return;
+  ui.tooltipName.textContent = item.name;
+  ui.tooltipSize.textContent = sizeLabel(item);
+  ui.tooltipPath.textContent = item.path ? displayPath(item.path) : "";
+  ui.tooltipPath.hidden = !item.path;
+  const width = ui.tooltip.offsetWidth;
+  const height = ui.tooltip.offsetHeight;
+  ui.tooltip.style.left = `${Math.max(8, Math.min(event.clientX + 12, window.innerWidth - width - 8))}px`;
+  ui.tooltip.style.top = `${Math.max(8, event.clientY + height + 12 > window.innerHeight ? event.clientY - height - 8 : event.clientY + 12)}px`;
 }
 
-function updateProgressDisplay() {
-  const label = document.getElementById("progress-label");
-  const detail = document.getElementById("progress-detail");
-  if (label) label.textContent = `${fmt(progressState.bytes)} scanned`;
-  if (detail) {
-    const path = progressState.currentPath;
-    detail.textContent = path.length > 60 ? "…" + path.slice(-60) : path;
-    detail.title = path;
-  }
-}
+const drawMap = createTreemap(
+  element<HTMLCanvasElement>("treemap-canvas"),
+  (item: Item) => item,
+  item => item.children,
+  showTooltip,
+  item => void browse(item),
+  item => void showItemActions(item),
+  formatSize,
+);
 
-// ============================================================================
-// Topology to EntryState Conversion
-// ============================================================================
-
-function topologyToEntryStates(node: TopologyNode, depth: number): EntryState[] {
-  if (depth > CONFIG.MAX_NESTED_DEPTH) return [];
-
-  const states: EntryState[] = [];
-
-  const sortedChildren = [...node.children].sort((a, b) => b.size - a.size);
-
-  for (const child of sortedChildren) {
-    const childPath = child.is_aggregated ? "" : child.path;
-
-    const state: EntryState = {
-      entry: {
-        path: childPath,
-        name: child.name,
-        size: child.size,
-        is_directory: child.is_dir,
-        is_symlink: false,
-        unreadable: child.unreadable,
-        child_count: child.is_dir ? child.file_count : undefined,
-      },
-      scanState: 'complete',
-      depth,
-    };
-
-    // Recursively add children for directories
-    if (child.is_dir && child.children.length > 0) {
-      state.children = topologyToEntryStates(child, depth + 1);
-    }
-
-    states.push(state);
-  }
-
-  return states;
-}
-
-// ============================================================================
-// Treemap Rendering
-// ============================================================================
-
-function getScanStateColor(state: EntryState): [number, number, number, number] {
-  const baseColor = sizeToColor(state.entry.size, state.depth);
-
-  switch (state.scanState) {
-    case 'pending':
-      return [0.15, 0.25, 0.40, 0.7];
-    case 'scanning':
-      return [0.20, 0.45, 0.75, 1.0];
-    case 'complete':
-      return baseColor;
-  }
-}
-
-function sizeToColor(size: number, depth: number = 0): [number, number, number, number] {
-  const GB = 1024 * 1024 * 1024;
-  const MB = 1024 * 1024;
-
-  // Different color palettes per depth for visual distinction
-  if (depth === 0) {
-    // Root level - blues
-    if (size >= 10 * GB) return [0.08, 0.20, 0.50, 1.0];
-    if (size >= GB) return [0.12, 0.32, 0.58, 1.0];
-    if (size >= 100 * MB) return [0.18, 0.40, 0.65, 1.0];
-    if (size >= MB) return [0.25, 0.48, 0.70, 1.0];
-    return [0.35, 0.55, 0.75, 1.0];
-  } else if (depth === 1) {
-    // First nesting - teals
-    if (size >= GB) return [0.10, 0.45, 0.50, 1.0];
-    if (size >= 100 * MB) return [0.15, 0.52, 0.58, 1.0];
-    if (size >= MB) return [0.22, 0.58, 0.62, 1.0];
-    return [0.30, 0.62, 0.68, 1.0];
-  } else if (depth === 2) {
-    // Second nesting - greens
-    if (size >= GB) return [0.15, 0.50, 0.30, 1.0];
-    if (size >= 100 * MB) return [0.20, 0.55, 0.35, 1.0];
-    if (size >= MB) return [0.28, 0.60, 0.42, 1.0];
-    return [0.35, 0.65, 0.50, 1.0];
-  } else {
-    // Deeper nesting - amber/orange
-    if (size >= GB) return [0.55, 0.40, 0.15, 1.0];
-    if (size >= 100 * MB) return [0.60, 0.48, 0.20, 1.0];
-    if (size >= MB) return [0.65, 0.55, 0.28, 1.0];
-    return [0.70, 0.60, 0.35, 1.0];
-  }
-}
-
-function updateTreemap() {
-  if (!canvas2d) return;
-  entryMap.clear();
-  const sorted = [...entryStates].sort((a, b) => b.entry.size - a.entry.size);
-  const shown = sorted.slice(0, CONFIG.MAX_OVERVIEW_BLOCKS);
-  const rest = sorted.slice(CONFIG.MAX_OVERVIEW_BLOCKS);
-  const remainingBytes = rest.reduce((sum, state) => sum + state.entry.size, 0);
-  if (rest.length && (remainingBytes > 0 || !shown.some(state => state.entry.size > 0))) {
-    shown.push({
-      entry: { name: `${fmtNumber(rest.length)} more items`, path: "", size: remainingBytes, is_directory: false, is_symlink: false },
-      scanState: "complete",
-      depth: 0,
-    });
-  }
-  const hasBytes = shown.some(({entry}) => entry.size > 0);
-  const items = shown.flatMap((state, id) => {
-    if (hasBytes && state.entry.size === 0) return [];
-    entryMap.set(id, state);
-    return [{ size: hasBytes ? state.entry.size : 1, id }];
-  });
-  const total = items.reduce((sum, item) => sum + item.size, 0);
-  gpuBlocks = calculateTreemapLayout(items, 0, 0, 1, 1, total, 0).map(block => ({
-    ...block,
-    color: getScanStateColor(entryMap.get(block.id)!),
-  }));
-  updateAnimatedBlocks();
-  requestCanvasFrame();
-}
-
-// Animation state for smooth transitions
-interface AnimatedBlock {
-  targetX: number;
-  targetY: number;
-  targetW: number;
-  targetH: number;
-  currentX: number;
-  currentY: number;
-  currentW: number;
-  currentH: number;
-  color: [number, number, number, number];
-  id: number;
-  path: string;
-}
-
-let animatedBlocks: AnimatedBlock[] = [];
-let lastRenderTime = 0;
-
-function lerp(current: number, target: number, factor: number): number {
-  return current + (target - current) * factor;
-}
-
-function updateAnimatedBlocks() {
-  const canvas = canvas2d?.canvas;
-  if (!canvas) return;
-
-  const newAnimated: AnimatedBlock[] = [];
-  const centerX = canvas.width / 2;
-  const centerY = canvas.height / 2;
-
-  for (const block of gpuBlocks) {
-    const state = entryMap.get(block.id);
-    const path = state?.entry.path || `block-${block.id}`;
-
-    const existing = animatedBlocks.find(ab => ab.path === path);
-    const targetX = block.x * canvas.width;
-    const targetY = block.y * canvas.height;
-    const targetW = block.width * canvas.width;
-    const targetH = block.height * canvas.height;
-
-    if (existing) {
-      existing.id = block.id;
-      existing.targetX = targetX;
-      existing.targetY = targetY;
-      existing.targetW = targetW;
-      existing.targetH = targetH;
-      existing.color = block.color;
-      newAnimated.push(existing);
-    } else {
-      newAnimated.push({
-        targetX, targetY, targetW, targetH,
-        currentX: centerX - 2,
-        currentY: centerY - 2,
-        currentW: 4, currentH: 4,
-        color: block.color,
-        id: block.id,
-        path,
-      });
-    }
-  }
-
-  animatedBlocks = newAnimated;
-}
-
-// Draw nested children recursively
-function drawNestedChildren(
-  ctx: CanvasRenderingContext2D,
-  children: EntryState[],
-  x: number, y: number, w: number, h: number,
-  depth: number,
-  parentName: string,
-  pulsePhase: number
-) {
-  if (depth > CONFIG.MAX_NESTED_DEPTH || children.length === 0) return;
-  if (w < CONFIG.MIN_BLOCK_SIZE_PX || h < CONFIG.MIN_BLOCK_SIZE_PX) return;
-
-  const padding = 3;
-  const headerHeight = (w > 50 && h > 40) ? 22 : 0;
-
-  const childArea = {
-    x: x + padding,
-    y: y + headerHeight + padding,
-    w: w - padding * 2,
-    h: h - headerHeight - padding * 2
+function topologyItem(node: TopologyNode): Item {
+  return {
+    path: node.is_aggregated ? "" : node.path,
+    name: node.name,
+    size: node.size,
+    is_directory: node.is_dir,
+    unreadable: node.unreadable,
+    pending: false,
+    children: node.children.length ? node.children.map(topologyItem) : undefined,
   };
+}
 
-  if (childArea.w < 30 || childArea.h < 30) return;
+function bySize(a: Item, b: Item): number {
+  return b.size - a.size || a.name.localeCompare(b.name);
+}
 
-  // Inset background
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.15)';
-  ctx.fillRect(childArea.x, childArea.y, childArea.w, childArea.h);
+async function updateCapacity(path: string) {
+  const request = ++capacityRequest;
+  const capacity = await invoke<[number, number, number]>("get_disk_info", { path }).catch(() => null);
+  if (request !== capacityRequest) return;
+  if (!capacity || capacity[0] === 0) {
+    ui.capacity.textContent = "Capacity unavailable";
+    ui.total.textContent = "";
+    ui.meter.hidden = true;
+    return;
+  }
+  const [total, used, free] = capacity;
+  ui.capacity.textContent = `${formatSize(free)} free`;
+  ui.total.textContent = `of ${formatSize(total)}`;
+  ui.meter.value = Math.min(1, Math.max(0, used / total));
+  ui.meter.title = `${formatSize(used)} used`;
+  ui.meter.classList.toggle("low", free / total < 0.1);
+  ui.meter.hidden = false;
+}
 
-  // Calculate treemap layout for children
-  const visibleChildren = children.slice(0, CONFIG.MAX_CHILDREN_PER_LEVEL);
-  const totalSize = visibleChildren.reduce((sum, c) => sum + Math.max(1, c.entry.size), 0);
+function renderControls() {
+  const busy = scanning || choosing || trashing;
+  for (const control of [ui.scope, ui.choose, ui.disk, ui.metric, ui.cloud]) control.disabled = busy;
+  ui.rescan.disabled = busy || !view;
+  ui.back.disabled = busy || history.length === 0;
+  ui.disk.hidden = scanning;
+  ui.stop.hidden = !scanning;
+  ui.path.textContent = displayPath(view?.path ?? "/");
+  ui.path.title = view?.path ?? "";
+  ui.progress.hidden = !scanning;
+  if (view) ui.scope.value = view.scope;
+}
 
-  const childItems = visibleChildren.map((c, i) => ({
-    size: Math.max(1, c.entry.size),
-    id: i
-  }));
+function renderView({ resetScroll = false } = {}) {
+  renderControls();
+  ui.output.textContent = view?.status ?? "";
+  ui.tooltip.hidden = true;
+  renderResults();
+  if (resetScroll) ui.rows.scrollTop = 0;
+}
 
-  const childBlocks = calculateTreemapLayout(
-    childItems,
-    0, 0, 1, 1,
-    totalSize,
-    depth
-  );
-
-  for (let i = 0; i < childBlocks.length; i++) {
-    const block = childBlocks[i];
-    const childState = visibleChildren[block.id];
-
-    const cx = childArea.x + block.x * childArea.w;
-    const cy = childArea.y + block.y * childArea.h;
-    const cw = block.width * childArea.w - 2;
-    const ch = block.height * childArea.h - 2;
-
-    if (cw < 4 || ch < 4) continue;
-
-    // Track for tooltip
-    nestedBlocks.push({
-      x: cx + 1, y: cy + 1, w: cw, h: ch,
-      state: childState,
-      parentName
+function renderResults() {
+  const items = view?.items ?? [];
+  const shown = items.slice(0, MAP_LIMIT);
+  if (items.length > MAP_LIMIT) {
+    shown.push({
+      name: `${number.format(items.length - MAP_LIMIT)} more items`,
+      path: "",
+      is_directory: false,
+      pending: false,
+      size: items.slice(MAP_LIMIT).reduce((total, item) => total + item.size, 0),
     });
+  }
+  drawMap(shown);
+  ui.mapEmpty.hidden = items.length > 0;
+  ui.mapLegend.hidden = items.length === 0;
+  if (!items.length) {
+    ui.mapTitle.textContent = scanning ? "Scanning…" : !view ? "See what’s taking up space"
+      : view.scope === "artifacts" ? "No artifact folders found" : "No results";
+    ui.mapDescription.textContent = scanning || view ? "" : "Scan the disk or choose a folder.";
+    ui.mapDescription.hidden = !ui.mapDescription.textContent;
+  }
+  renderRows();
+}
 
-    // Draw child block
-    const [r, g, b, a] = sizeToColor(childState.entry.size, depth);
+function resultName(item: Item): string {
+  if (view?.scope !== "artifacts") return item.name;
+  const path = displayPath(item.path);
+  const base = view.path === "/" || view.path === diskRoot ? "/" : displayPath(view.path) + "/";
+  return path.startsWith(base) ? path.slice(base.length) : item.name;
+}
 
-    const gradient = ctx.createLinearGradient(cx, cy, cx, cy + ch);
-    gradient.addColorStop(0, `rgba(${Math.round(r*255)}, ${Math.round(g*255)}, ${Math.round(b*255)}, ${a})`);
-    gradient.addColorStop(1, `rgba(${Math.round(r*200)}, ${Math.round(g*200)}, ${Math.round(b*200)}, ${a * 0.9})`);
-    ctx.fillStyle = gradient;
-    ctx.fillRect(cx + 1, cy + 1, cw, ch);
+function resultRow(item: Item): HTMLLIElement {
+  const row = document.createElement("li");
+  row.dataset.path = item.path;
+  const name = document.createElement(item.is_directory && item.path ? "button" : "span");
+  name.className = "inventory-name";
+  name.title = item.path;
+  const icon = document.createElement("span");
+  icon.className = item.is_directory ? "entry-icon folder" : "entry-icon";
+  icon.setAttribute("aria-hidden", "true");
+  const label = document.createElement("span");
+  label.textContent = resultName(item);
+  name.append(icon, label);
+  if (name instanceof HTMLButtonElement) {
+    name.type = "button";
+    name.dataset.action = "browse";
+    name.disabled = scanning || trashing;
+    name.onclick = () => void browse(item);
+  }
+  const size = document.createElement("span");
+  size.className = "inventory-size";
+  size.textContent = sizeLabel(item);
+  row.append(name, size);
 
-    // Border
-    ctx.strokeStyle = 'rgba(0, 0, 0, 0.4)';
-    ctx.lineWidth = 1;
-    ctx.strokeRect(cx + 1, cy + 1, cw, ch);
+  if (item.path) {
+    const reveal = document.createElement("button");
+    reveal.type = "button";
+    reveal.dataset.action = "reveal";
+    reveal.textContent = "Reveal";
+    reveal.setAttribute("aria-label", `Reveal ${resultName(item)} in Finder`);
+    reveal.onclick = () => void revealItem(item);
+    const more = document.createElement("button");
+    more.className = "icon-button";
+    more.type = "button";
+    more.dataset.action = "more";
+    more.textContent = "⋯";
+    more.setAttribute("aria-label", `Actions for ${resultName(item)}`);
+    more.title = "Item actions";
+    more.onclick = () => void showItemActions(item);
+    row.oncontextmenu = event => {
+      event.preventDefault();
+      void showItemActions(item);
+    };
+    row.append(reveal, more);
+  }
+  return row;
+}
 
-    // Label if big enough - improved readability
-    if (cw > 40 && ch > 25) {
-      const fontSize = Math.min(14, Math.max(10, Math.floor(Math.min(cw, ch) / 5)));
-      ctx.font = `600 ${fontSize}px system-ui, -apple-system, sans-serif`;
+function renderRows() {
+  const rawQuery = ui.filter.value;
+  const query = rawQuery.trim().toLocaleLowerCase();
+  ui.clear.hidden = !rawQuery;
+  if (view) view.query = rawQuery;
+  const items = view?.items ?? [];
+  const matched = query
+    ? items.filter(item => (view?.scope === "artifacts" ? displayPath(item.path) : item.name).toLocaleLowerCase().includes(query))
+    : items;
+  const pages = Math.max(1, Math.ceil(matched.length / PAGE_SIZE));
+  const page = Math.min(view?.page ?? 0, pages - 1);
+  if (view) view.page = page;
+  const start = page * PAGE_SIZE;
+  ui.pager.hidden = pages <= 1;
+  ui.prev.disabled = page === 0;
+  ui.next.disabled = page >= pages - 1;
+  const summary = pages > 1
+    ? `${number.format(start + 1)}–${number.format(Math.min(start + PAGE_SIZE, matched.length))} of ${number.format(matched.length)}`
+    : matched.length ? `${number.format(matched.length)} ${matched.length === 1 ? "result" : "results"}`
+    : query ? "No matches" : "";
+  if (ui.range.textContent !== summary) ui.range.textContent = summary;
 
-      const icon = childState.entry.is_directory ? '📁' : '📄';
-      let name = childState.entry.name;
-      const maxChars = Math.floor((cw - 10) / (fontSize * 0.55));
-      if (name.length > maxChars) name = name.substring(0, maxChars - 1) + '…';
+  const focused = document.activeElement as HTMLElement | null;
+  const focusedRow = focused?.closest("li");
+  const focusedPath = focusedRow?.parentElement === ui.rows ? focusedRow.dataset.path : undefined;
+  const fragment = document.createDocumentFragment();
+  let restore: HTMLButtonElement | null = null;
+  for (const item of matched.slice(start, start + PAGE_SIZE)) {
+    const row = resultRow(item);
+    fragment.append(row);
+    if (focusedPath && item.path === focusedPath && focused?.dataset.action) {
+      restore = row.querySelector(`[data-action="${focused.dataset.action}"]:not(:disabled)`);
+    }
+  }
+  ui.rows.replaceChildren(fragment);
+  ui.rows.hidden = matched.length === 0;
+  if (focusedPath) (restore ?? ui.filter).focus({ preventScroll: true });
+}
 
-      // Multi-layer shadow for better readability
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.8)';
-      ctx.fillText(`${icon} ${name}`, cx + 5, cy + fontSize + 3);
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
-      ctx.fillText(`${icon} ${name}`, cx + 4, cy + fontSize + 2);
-      ctx.fillStyle = '#ffffff';
-      ctx.fillText(`${icon} ${name}`, cx + 3, cy + fontSize + 1);
+async function revealItem(item: Item) {
+  try { await invoke("reveal_in_finder", { path: item.path }); }
+  catch (error) { ui.output.textContent = String(error); }
+}
 
-      // Size with better contrast
-      if (ch > 45 && childState.entry.size > 0) {
-        ctx.font = `500 ${fontSize}px system-ui`;
-        ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
-        ctx.fillText(fmt(childState.entry.size), cx + 4, cy + fontSize * 2 + 6);
-        ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
-        ctx.fillText(fmt(childState.entry.size), cx + 3, cy + fontSize * 2 + 5);
+async function showItemActions(item: Item) {
+  if (!item.path || ui.itemDialog.open || trashing) return;
+  itemInDialog = item;
+  ui.itemTitle.textContent = item.name;
+  ui.itemPath.textContent = displayPath(item.path);
+  ui.trash.hidden = true;
+  ui.itemDialog.returnValue = "";
+  ui.itemDialog.showModal();
+  if (view?.scope !== "artifacts" || scanning) return;
+  const eligible = await invoke<boolean>("can_trash_artifact", { path: item.path }).catch(() => false);
+  if (ui.itemDialog.open && itemInDialog === item) ui.trash.hidden = !eligible;
+}
+
+async function handleItemAction() {
+  const item = itemInDialog;
+  itemInDialog = undefined;
+  if (!item) return;
+  if (ui.itemDialog.returnValue === "copy") {
+    try {
+      await invoke("copy_path", { path: item.path });
+      ui.output.textContent = "Path copied";
+    } catch (error) {
+      ui.output.textContent = String(error);
+    }
+  } else if (ui.itemDialog.returnValue === "reveal") {
+    await revealItem(item);
+  } else if (ui.itemDialog.returnValue === "trash" && !scanning && view?.scope === "artifacts") {
+    trashing = true;
+    renderControls();
+    try {
+      if (await invoke<boolean>("trash_artifact", { path: item.path })) {
+        // The rescan refreshes coverage and hard-link ownership.
+        trashing = false;
+        history = [];
+        await scanDirectory(view.path, view.scope);
+        ui.output.textContent = `Moved ${item.name} to Trash · ${view.status}`;
       }
-    }
-
-    // Recursively draw nested children
-    if (childState.children && childState.children.length > 0 && cw > 60 && ch > 60) {
-      drawNestedChildren(
-        ctx, childState.children,
-        cx + 1, cy + 1, cw, ch,
-        depth + 1,
-        childState.entry.name,
-        pulsePhase
-      );
+    } catch (error) {
+      ui.output.textContent = String(error);
+    } finally {
+      trashing = false;
+      renderControls();
     }
   }
 }
 
-function drawBlock(
-  ctx: CanvasRenderingContext2D,
-  x: number, y: number, w: number, h: number,
-  state: EntryState | undefined,
-  pulsePhase: number,
-  depth: number = 0
-) {
-  if (w < 2 || h < 2) return;
-
-  let [r, g, b, a] = state ? getScanStateColor(state) : [0.3, 0.5, 0.8, 1.0];
-
-  if (state?.scanState === 'scanning') {
-    a = a * pulsePhase;
+async function browse(item: Item) {
+  if (!view || scanning || choosing || trashing) return;
+  if (!item.is_directory || !item.path) {
+    if (item.path) await showItemActions(item);
+    return;
   }
-
-  // Block fill
-  const gradient = ctx.createLinearGradient(x, y, x, y + h);
-  gradient.addColorStop(0, `rgba(${Math.round(r*255)}, ${Math.round(g*255)}, ${Math.round(b*255)}, ${a})`);
-  gradient.addColorStop(1, `rgba(${Math.round(r*180)}, ${Math.round(g*180)}, ${Math.round(b*180)}, ${a * 0.9})`);
-  ctx.fillStyle = gradient;
-  ctx.fillRect(x + 1, y + 1, w - 2, h - 2);
-
-  // Draw nested children
-  if (state?.children && state.children.length > 0 && w > 60 && h > 60) {
-    const headerHeight = (w > 60 && h > 50) ? 28 : 0;
-    const padding = 4;
-
-    drawNestedChildren(
-      ctx, state.children,
-      x + padding, y + headerHeight + padding,
-      w - padding * 2, h - headerHeight - padding * 2,
-      1,
-      state.entry.name,
-      pulsePhase
-    );
-  }
-
-  // Border
-  ctx.strokeStyle = "rgba(0, 0, 0, 0.8)";
-  ctx.lineWidth = 1.5;
-  ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
-
-  // Label - improved readability with multi-layer shadow
-  if (state && w > 60 && h > 40) {
-    const entry = state.entry;
-    const padding = 8;
-    const nameFontSize = Math.min(20, Math.max(13, Math.floor(Math.min(w, h) / 5)));
-
-    ctx.textBaseline = 'top';
-    ctx.font = `700 ${nameFontSize}px system-ui, -apple-system, sans-serif`;
-
-    const typeIcon = entry.is_directory ? '📁' : '📄';
-    let displayName = entry.name;
-    const maxTextWidth = w - padding * 2 - 10;
-
-    let nameWidth = ctx.measureText(typeIcon + ' ' + displayName).width;
-    while (nameWidth > maxTextWidth && displayName.length > 3) {
-      displayName = displayName.slice(0, -4) + '…';
-      nameWidth = ctx.measureText(typeIcon + ' ' + displayName).width;
-    }
-
-    // Multi-layer shadow for crisp text on any background
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.9)';
-    ctx.fillText(`${typeIcon} ${displayName}`, x + padding + 2, y + padding + 2);
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.6)';
-    ctx.fillText(`${typeIcon} ${displayName}`, x + padding + 1, y + padding + 1);
-    ctx.fillStyle = '#ffffff';
-    ctx.fillText(`${typeIcon} ${displayName}`, x + padding, y + padding);
-
-    // Size text with shadow
-    if (w > 80) {
-      const sizeText = fmt(entry.size);
-      const sizeFontSize = Math.max(12, nameFontSize - 2);
-      ctx.font = `600 ${sizeFontSize}px system-ui`;
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
-      ctx.fillText(sizeText, x + padding + 1, y + padding + nameFontSize + 5);
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
-      ctx.fillText(sizeText, x + padding, y + padding + nameFontSize + 4);
-    }
-  }
-}
-
-function renderCanvas2D() {
-  if (!canvas2d) return;
-
-  const canvas = canvas2d.canvas;
-  const ctx = canvas2d;
-  const now = performance.now();
-  const dt = Math.min((now - lastRenderTime) / 16.67, 2);
-  lastRenderTime = now;
-
-  nestedBlocks = [];
-
-  ctx.fillStyle = "#0d0d14";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-  if (animatedBlocks.length === 0) return;
-
-  const pulsePhase = Math.sin(now / 400) * 0.3 + 0.7;
-
-  for (const block of animatedBlocks) {
-    block.currentX = lerp(block.currentX, block.targetX, CONFIG.ANIMATION_SPEED * dt);
-    block.currentY = lerp(block.currentY, block.targetY, CONFIG.ANIMATION_SPEED * dt);
-    block.currentW = lerp(block.currentW, block.targetW, CONFIG.ANIMATION_SPEED * dt);
-    block.currentH = lerp(block.currentH, block.targetH, CONFIG.ANIMATION_SPEED * dt);
-
-    const state = entryMap.get(block.id);
-    drawBlock(ctx, block.currentX, block.currentY, block.currentW, block.currentH, state, pulsePhase, 0);
-  }
-
-  // Continue animation if needed
-  if (isScanning || animatedBlocks.some(b =>
-    Math.abs(b.currentX - b.targetX) > 0.5 ||
-    Math.abs(b.currentY - b.targetY) > 0.5 ||
-    Math.abs(b.currentW - b.targetW) > 0.5 ||
-    Math.abs(b.currentH - b.targetH) > 0.5
-  )) {
-    requestCanvasFrame();
-  }
-}
-
-// ============================================================================
-// Canvas setup
-// ============================================================================
-
-let animationFrameId: number | null = null;
-
-function requestCanvasFrame() {
-  if (animationFrameId !== null) return;
-  animationFrameId = requestAnimationFrame(() => {
-    animationFrameId = null;
-    renderCanvas2D();
-  });
-}
-
-function initCanvas(): boolean {
-  const canvas = document.querySelector<HTMLCanvasElement>("#treemap-canvas");
-  if (!canvas) return false;
-  canvas2d = canvas.getContext("2d");
-  if (!canvas2d) return false;
-  setupCanvasEvents(canvas);
-  new ResizeObserver(handleResize).observe(canvas);
-  window.addEventListener("resize", handleResize);
-  lastRenderTime = performance.now();
-  handleResize();
-  return true;
-}
-
-function handleResize() {
-  const canvas = canvas2d?.canvas;
-  if (!canvas) return;
-  const rect = canvas.getBoundingClientRect();
-  const dpr = window.devicePixelRatio || 1;
-  const width = Math.max(1, Math.round(rect.width * dpr));
-  const height = Math.max(1, Math.round(rect.height * dpr));
-  if (canvas.width === width && canvas.height === height) return;
-  canvas.width = width;
-  canvas.height = height;
-  updateTreemap();
-}
-
-// ============================================================================
-// Tooltip
-// ============================================================================
-
-function escapeHtml(value: string): string {
-  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-}
-
-function showTooltip(state: EntryState, x: number, y: number) {
-  const tooltip = document.getElementById("tooltip");
-  if (!tooltip) return;
-
-  const entry = state.entry;
-  const stateIcon = state.scanState === 'complete' ? '✓' :
-                    state.scanState === 'scanning' ? '⏳' : '⋯';
-  const hasChildren = state.children && state.children.length > 0;
-  const clickHint = hasChildren ? '<div style="color:#4ade80;font-size:11px;margin-top:4px">Click to zoom in →</div>' : '';
-
-  tooltip.innerHTML = `
-    <div class="tooltip-name">${entry.is_directory ? "📁" : "📄"} ${escapeHtml(entry.name)} <span class="tooltip-state">${stateIcon}</span></div>
-    <div class="tooltip-size">${fmt(entry.size)}</div>
-    ${entry.path ? `<div class="tooltip-path">${escapeHtml(entry.path)}</div>` : ""}
-    ${entry.child_count ? `<div class="tooltip-children">${fmtNumber(entry.child_count)} items</div>` : ""}
-    ${clickHint}
-  `;
-
-  const padding = 15;
-  let left = x + padding;
-  let top = y + padding;
-
-  if (left + 300 > window.innerWidth) left = x - 300 - padding;
-  if (top + 100 > window.innerHeight) top = y - 100 - padding;
-
-  tooltip.style.left = `${left}px`;
-  tooltip.style.top = `${top}px`;
-  tooltip.classList.add("visible");
-}
-
-function hideTooltip() {
-  const tooltip = document.getElementById("tooltip");
-  if (tooltip) tooltip.classList.remove("visible");
-}
-
-function showTooltipForNested(nestedBlock: NestedBlock, x: number, y: number) {
-  const tooltip = document.getElementById("tooltip");
-  if (!tooltip) return;
-
-  const entry = nestedBlock.state.entry;
-  const state = nestedBlock.state;
-  const stateIcon = state.scanState === 'complete' ? '✓' :
-                    state.scanState === 'scanning' ? '⏳' : '⋯';
-  const hasChildren = state.children && state.children.length > 0;
-  const clickHint = hasChildren ? '<div style="color:#4ade80;font-size:11px;margin-top:4px">Click to zoom in →</div>' : '';
-
-  tooltip.innerHTML = `
-    <div class="tooltip-name">${entry.is_directory ? "📁" : "📄"} ${escapeHtml(entry.name)} <span class="tooltip-state">${stateIcon}</span></div>
-    <div class="tooltip-size">${fmt(entry.size)}</div>
-    <div class="tooltip-path" style="opacity:0.6;font-size:10px">in ${escapeHtml(nestedBlock.parentName)}/</div>
-    ${entry.path ? `<div class="tooltip-path">${escapeHtml(entry.path)}</div>` : ""}
-    ${clickHint}
-  `;
-
-  const padding = 15;
-  let left = x + padding;
-  let top = y + padding;
-
-  if (left + 300 > window.innerWidth) left = x - 300 - padding;
-  if (top + 100 > window.innerHeight) top = y - 100 - padding;
-
-  tooltip.style.left = `${left}px`;
-  tooltip.style.top = `${top}px`;
-  tooltip.classList.add("visible");
-}
-
-// ============================================================================
-// Canvas Events
-// ============================================================================
-
-function getBlockAtCanvasPosition(x: number, y: number): AnimatedBlock | undefined {
-  for (let index = animatedBlocks.length - 1; index >= 0; index--) {
-    const block = animatedBlocks[index];
-    if (x >= block.currentX && x <= block.currentX + block.currentW &&
-        y >= block.currentY && y <= block.currentY + block.currentH) return block;
-  }
-}
-
-function getNestedBlockAtPosition(canvasX: number, canvasY: number): NestedBlock | null {
-  for (let i = nestedBlocks.length - 1; i >= 0; i--) {
-    const nb = nestedBlocks[i];
-    if (canvasX >= nb.x && canvasX <= nb.x + nb.w &&
-        canvasY >= nb.y && canvasY <= nb.y + nb.h) {
-      return nb;
-    }
-  }
-  return null;
-}
-
-function setupCanvasEvents(canvas: HTMLCanvasElement) {
-  let hoveredState: EntryState | null = null;
-
-  canvas.addEventListener("mousemove", (e) => {
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    const x = (e.clientX - rect.left) * scaleX;
-    const y = (e.clientY - rect.top) * scaleY;
-
-    const nestedBlock = getNestedBlockAtPosition(x, y);
-    if (nestedBlock) {
-      if (nestedBlock.state !== hoveredState) {
-        hoveredState = nestedBlock.state;
-        showTooltipForNested(nestedBlock, e.clientX, e.clientY);
-      } else {
-        const tooltip = document.getElementById("tooltip");
-        if (tooltip) {
-          tooltip.style.left = `${e.clientX + 15}px`;
-          tooltip.style.top = `${e.clientY + 15}px`;
-        }
-      }
-      return;
-    }
-
-    const block = getBlockAtCanvasPosition(x, y);
-    if (block) {
-      const state = entryMap.get(block.id);
-      if (state && state !== hoveredState) {
-        hoveredState = state;
-        showTooltip(state, e.clientX, e.clientY);
-      } else if (state) {
-        const tooltip = document.getElementById("tooltip");
-        if (tooltip) {
-          tooltip.style.left = `${e.clientX + 15}px`;
-          tooltip.style.top = `${e.clientY + 15}px`;
-        }
-      }
-    } else {
-      hoveredState = null;
-      hideTooltip();
-    }
-  });
-
-  canvas.addEventListener("mouseleave", () => {
-    hoveredState = null;
-    hideTooltip();
-  });
-
-  canvas.addEventListener("click", (e) => {
-    const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
-    const x = (e.clientX - rect.left) * scaleX;
-    const y = (e.clientY - rect.top) * scaleY;
-
-    // Check nested blocks first
-    const nestedBlock = getNestedBlockAtPosition(x, y);
-    if (nestedBlock && nestedBlock.state.entry.is_directory) {
-      zoomInto(nestedBlock.state);
-      return;
-    }
-
-    const block = getBlockAtCanvasPosition(x, y);
-    if (block) {
-      const state = entryMap.get(block.id);
-      if (state && state.entry.is_directory) {
-        zoomInto(state);
-      }
-    }
-  });
-}
-
-// ============================================================================
-// Navigation and scanning
-// ============================================================================
-
-function showCurrentView() {
-  const path = document.getElementById("current-path");
-  if (path) path.textContent = currentPath;
-  const back = document.getElementById("back-btn") as HTMLButtonElement;
-  back.disabled = isScanning || viewStack.length === 0;
-  const output = document.getElementById("output");
-  if (output) output.textContent = scanStatus;
-  updateTreemap();
-  updateInventoryList();
-  updateStatsDisplay();
-}
-
-async function zoomInto(state: EntryState) {
-  if (isScanning || !state.entry.is_directory || !state.entry.path) return;
-  const filter = document.querySelector<HTMLInputElement>("#filter")!;
-  viewStack.push({ path: currentPath, entries: entryStates, status: scanStatus, query: filter.value, page: resultPage });
-  filter.value = "";
-  resultPage = 0;
-  if (state.children?.length && state.children.every(child => child.entry.path)) {
-    currentPath = state.entry.path;
-    entryStates = state.children;
-    scanStatus = "";
-    showCurrentView();
+  history.push(view);
+  ui.filter.value = "";
+  if (view.scope === "all" && !view.status.startsWith("Cancelled") && item.children?.length
+      && item.children.every(child => child.path)) {
+    view = { path: item.path, items: [...item.children].sort(bySize), scope: "all", status: "", query: "", page: 0 };
+    renderView({ resetScroll: true });
   } else {
-    await scanDirectory(state.entry.path);
+    await scanDirectory(item.path, "all");
   }
 }
 
 function goBack() {
-  if (isScanning) return;
-  const previous = viewStack.pop();
+  if (scanning || choosing || trashing) return;
+  const previous = history.pop();
   if (!previous) return;
-  currentPath = previous.path;
-  entryStates = previous.entries;
-  scanStatus = previous.status;
-  document.querySelector<HTMLInputElement>("#filter")!.value = previous.query;
-  resultPage = previous.page;
-  showCurrentView();
+  view = previous;
+  ui.filter.value = view.query;
+  renderView({ resetScroll: true });
 }
 
-function updateInventoryList() {
-  const rows = document.getElementById("inventory-rows");
-  const filter = document.getElementById("filter") as HTMLInputElement;
-  if (!rows || !filter) return;
-  const query = filter.value.trim().toLocaleLowerCase();
-  const states = entryStates.filter(({ entry }) => entry.name.toLocaleLowerCase().includes(query));
-  states.sort((a, b) => b.entry.size - a.entry.size);
-  const fragment = document.createDocumentFragment();
-  const perPage = CONFIG.RESULTS_PER_PAGE;
-  const pages = Math.max(1, Math.ceil(states.length / perPage));
-  resultPage = Math.min(resultPage, pages - 1);
-  const start = resultPage * perPage;
-  const pager = document.querySelector<HTMLElement>("#result-pager")!;
-  pager.hidden = pages <= 1;
-  document.querySelector<HTMLButtonElement>("#results-prev")!.disabled = resultPage === 0;
-  document.querySelector<HTMLButtonElement>("#results-next")!.disabled = resultPage >= pages - 1;
-  document.querySelector("#result-range")!.textContent = `${fmtNumber(start + 1)}–${fmtNumber(Math.min(start + perPage, states.length))} of ${fmtNumber(states.length)}`;
-  for (const state of states.slice(start, start + perPage)) {
-    const { entry } = state;
-    const row = document.createElement("li");
-    const name = document.createElement(entry.is_directory ? "button" : "span");
-    name.textContent = entry.name;
-    name.title = entry.path;
-    name.className = "inventory-name";
-    if (name instanceof HTMLButtonElement) {
-      name.disabled = isScanning;
-      name.addEventListener("click", () => void zoomInto(state));
-    }
-    const size = document.createElement("span");
-    size.className = "inventory-size";
-    size.textContent = entry.unreadable ? "Unavailable" : state.scanState === "pending" ? "—" : fmt(entry.size);
-    row.append(name, size);
-    if (entry.path) {
-      const reveal = document.createElement("button");
-      reveal.className = "reveal-btn";
-      reveal.textContent = "Reveal";
-      reveal.setAttribute("aria-label", `Reveal ${entry.name} in Finder`);
-      reveal.addEventListener("click", async () => {
-        try {
-          await invoke("reveal_in_finder", { path: entry.path });
-        } catch (error) {
-          const output = document.getElementById("output");
-          if (output) output.textContent = String(error);
-        }
-      });
-      row.append(reveal);
-    }
-    fragment.append(row);
-  }
-  rows.replaceChildren(fragment);
-  rows.hidden = states.length === 0;
+function selectedScope(): Scope {
+  return ui.scope.value === "artifacts" ? "artifacts" : "all";
 }
 
-interface DirScannedPayload {
-  scan_id: number;
-  path: string;
-  name: string;
-  size: number;
-  files: number;
-  pending_hard_links: boolean;
-  unreadable: boolean;
-  children: TopologyNode[];
-}
-
-let streamingEntryMap = new Map<string, EntryState>();
-
-async function scanDirectory(path: string) {
-  if (isScanning) return;
+async function scanDirectory(path: string, scope = selectedScope()) {
+  if (scanning || trashing) return;
   const id = ++scanId;
-  currentPath = path;
-  isScanning = true;
-  resultPage = 0;
-  scanStatus = "Scanning…";
-  smoothedThroughput = lastBytes = lastTime = 0;
-  progressState = { dirs: 0, files: 0, bytes: 0, currentPath: path };
-  entryStates = [];
-  streamingEntryMap.clear();
-  animatedBlocks = [];
-  const scan = document.getElementById("scan-btn") as HTMLButtonElement;
-  const disk = document.getElementById("disk-btn") as HTMLButtonElement;
-  const choose = document.getElementById("choose-btn") as HTMLButtonElement;
-  const mode = document.getElementById("metric") as HTMLSelectElement;
-  const cloud = document.querySelector<HTMLInputElement>("#include-cloud")!;
-  const cancel = document.getElementById("cancel-btn") as HTMLButtonElement;
-  scan.disabled = disk.disabled = choose.disabled = mode.disabled = cloud.disabled = true;
-  const includeCloud = cloud.checked;
-  showProgress();
-  updateProgressDisplay();
-  showCurrentView();
+  scanning = true;
+  streaming.clear();
+  view = {
+    path, scope, items: [], status: scope === "artifacts" ? "Looking for artifact folders…" : "Scanning…",
+    query: ui.filter.value, page: 0,
+  };
+  ui.stop.disabled = true;
+  ui.progressDetail.textContent = displayPath(path);
+  renderView({ resetScroll: true });
+  const metric = ui.metric.value as Metric;
+  const includeCloud = ui.cloud.checked;
+  void updateCapacity(path);
   try {
-    const [listing, capacity] = await Promise.all([
-      invoke<Entry[]>("list_dir", { path, includeCloud }),
-      invoke<[number, number, number]>("get_disk_info", { path }).catch(() => null),
-    ]);
-    diskInfo = capacity ? { total: capacity[0], free: capacity[2] } : { total: 0, free: 0 };
-    entryStates = listing.map((entry) => ({
-      entry: unshared && !entry.is_directory ? { ...entry, size: 0 } : entry,
-      scanState: entry.is_directory || unshared ? "pending" : "complete",
-      depth: 0,
-    }));
-    streamingEntryMap = new Map(entryStates.map((state) => [state.entry.path, state]));
-    showCurrentView();
-    const request = invoke<ScanResult>("scan_streaming", { path, unshared, includeCloud, scanId: id });
-    cancel.disabled = false;
+    await listeners;
+    if (scope === "all") {
+      const listing = await invoke<Entry[]>("list_dir", { path, includeCloud });
+      view.items = listing.map(item => ({
+        ...item, size: metric === "unshared" && !item.is_directory ? 0 : item.size,
+        pending: item.is_directory || metric === "unshared",
+      })).sort(bySize);
+      for (const item of view.items) streaming.set(item.path, item);
+      renderResults();
+    }
+
+    const request = invoke<ScanResult>("scan_streaming", {
+      path, unshared: metric === "unshared", includeCloud, artifactsOnly: scope === "artifacts", scanId: id,
+    });
+    ui.stop.disabled = false;
     const result = await request;
-    currentPath = result.root.path;
-    entryStates = topologyToEntryStates(result.root, 0);
-    const details = [
-      result.cancelled ? "Cancelled · partial results" : "Scan complete",
-      `${fmt(result.total_size)} ${unshared ? "unshared" : "allocated"}`,
+    view.path = result.root.path;
+    view.items = result.root.children.map(topologyItem).sort(bySize);
+    const status = [
+      result.cancelled ? "Stopped · partial results" : scope === "artifacts" ? "Artifact scan complete" : "Scan complete",
+      `${formatSize(result.total_size)} ${metric}`,
       `${result.scan_time_secs.toFixed(1)}s`,
     ];
-    if (result.errors) details.push(`${fmtNumber(result.errors)} read or measurement errors`);
-    if (result.skipped_mounts) details.push(`${fmtNumber(result.skipped_mounts)} mount entries skipped`);
-    if (result.skipped_cloud_folders) details.push(`${fmtNumber(result.skipped_cloud_folders)} cloud folders skipped`);
-    scanStatus = details.join(" · ");
+    if (result.errors) status.push(`${number.format(result.errors)} read or measurement errors`);
+    if (result.skipped_mounts) status.push(`${number.format(result.skipped_mounts)} mount entries skipped`);
+    if (result.skipped_cloud_folders) status.push(`${number.format(result.skipped_cloud_folders)} cloud folders skipped`);
+    view.status = status.join(" · ");
   } catch (error) {
-    scanStatus = `Scan failed · ${String(error)}`;
+    view.status = `Scan failed · ${String(error)}`;
   } finally {
-    isScanning = false;
-    scan.disabled = disk.disabled = choose.disabled = mode.disabled = cloud.disabled = false;
-    cancel.disabled = true;
-    hideProgress();
-    showCurrentView();
+    streaming.clear();
+    scanning = false;
+    ui.stop.disabled = true;
+    renderView();
   }
 }
 
-async function setupProgressListener() {
-  await listen<{scan_id: number; progress: ProgressPayload}>("scan-progress", ({ payload }) => {
-    if (!isScanning || payload.scan_id !== scanId) return;
-    const {progress} = payload;
-    progressState = {
-      dirs: progress.dirs_scanned,
-      files: progress.files_found,
-      bytes: progress.bytes_found,
-      currentPath: progress.current_path,
+const listeners = Promise.all([
+  listen<ProgressEvent>("scan-progress", ({ payload }) => {
+    if (!scanning || payload.scan_id !== scanId) return;
+    const { dirs_scanned, bytes_found, current_path } = payload.progress;
+    const message = `${formatSize(bytes_found)} measured · ${number.format(dirs_scanned)} folders · ${displayPath(current_path)}`;
+    ui.progressDetail.textContent = message;
+    ui.progressDetail.title = message;
+  }),
+  listen<DirectoryEvent>("dir-scanned", ({ payload }) => {
+    if (!scanning || payload.scan_id !== scanId || !view) return;
+    const item: Item = {
+      name: payload.name, path: payload.path, size: payload.size, is_directory: true,
+      unreadable: payload.unreadable, pending: payload.pending_hard_links,
+      children: payload.children.map(topologyItem),
     };
-    updateProgressDisplay();
-    updateStatsDisplay();
-  });
-  await listen<DirScannedPayload>("dir-scanned", ({ payload }) => {
-    if (!isScanning || payload.scan_id !== scanId) return;
-    let state = streamingEntryMap.get(payload.path);
-    if (!state) {
-      state = { entry: { path: payload.path, name: payload.name, size: 0, is_directory: true, is_symlink: false }, scanState: "pending", depth: 0 };
-      streamingEntryMap.set(payload.path, state);
-      entryStates.push(state);
-    }
-    state.entry.size = payload.size;
-    state.entry.unreadable = payload.unreadable;
-    state.entry.child_count = payload.files;
-    state.scanState = payload.pending_hard_links ? "scanning" : "complete";
-    state.children = topologyToEntryStates({ ...payload, path: state.entry.path, is_aggregated: false, is_dir: true, file_count: payload.files }, 1);
-    if (!resultsFramePending) {
-      resultsFramePending = true;
-      requestAnimationFrame(() => {
-        resultsFramePending = false;
-        if (!isScanning || payload.scan_id !== scanId) return;
-        updateTreemap();
-        updateInventoryList();
-      });
-    }
-  });
+    streaming.set(item.path, item);
+    if (renderPending) return;
+    renderPending = true;
+    requestAnimationFrame(() => {
+      renderPending = false;
+      if (!scanning || payload.scan_id !== scanId || !view) return;
+      view.items = [...streaming.values()].sort(bySize);
+      renderResults();
+    });
+  }),
+]);
+// Surface registration errors on the next scan without an unhandled rejection at startup.
+void listeners.catch(() => { ui.output.textContent = "Scan updates unavailable"; });
+
+function resetViewAndScan(path: string) {
+  history = [];
+  ui.filter.value = "";
+  void scanDirectory(path);
 }
 
-let resultsFramePending = false;
-
-document.addEventListener("DOMContentLoaded", async () => {
-  const output = document.getElementById("output")!;
-  const mode = document.getElementById("metric") as HTMLSelectElement;
-  const filter = document.querySelector<HTMLInputElement>("#filter")!;
-  document.getElementById("scan-btn")?.addEventListener("click", () => void scanDirectory(currentPath));
-  document.getElementById("disk-btn")?.addEventListener("click", () => {
-    viewStack = [];
-    filter.value = "";
-    void scanDirectory("/");
-  });
-  document.getElementById("choose-btn")?.addEventListener("click", async () => {
-    try {
-      const path = await open({ directory: true, multiple: false });
-      if (typeof path === "string" && !isScanning) {
-        viewStack = [];
-        filter.value = "";
-        await scanDirectory(path);
-      }
-    } catch (error) {
-      output.textContent = String(error);
-    }
-  });
-  document.getElementById("cancel-btn")?.addEventListener("click", async (event) => {
-    const button = event.currentTarget as HTMLButtonElement;
-    button.disabled = true;
-    try {
-      if (!(await invoke<boolean>("cancel_scan", { scanId })) && isScanning) button.disabled = false;
-    } catch (error) {
-      output.textContent = String(error);
-    }
-  });
-  document.getElementById("back-btn")?.addEventListener("click", goBack);
-  filter.addEventListener("input", () => {
-    resultPage = 0;
-    updateInventoryList();
-  });
-  for (const [id, step] of [["results-prev", -1], ["results-next", 1]] as const) {
-    document.getElementById(id)?.addEventListener("click", () => {
-      resultPage += step;
-      updateInventoryList();
-      document.getElementById("inventory-rows")!.scrollTop = 0;
-    });
-  }
-  mode.addEventListener("change", () => {
-    unshared = mode.value === "unshared";
-    viewStack = [];
-    void scanDirectory(currentPath);
-  });
-  document.getElementById("include-cloud")?.addEventListener("change", () => {
-    viewStack = [];
-    void scanDirectory(currentPath);
-  });
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !isScanning) goBack();
-  });
+ui.disk.onclick = () => resetViewAndScan("/");
+ui.choose.onclick = async () => {
+  choosing = true;
+  renderControls();
+  let chosen: string | null = null;
   try {
-    if (!initCanvas()) output.textContent = "Treemap renderer unavailable";
-    await setupProgressListener();
-    await scanDirectory("/");
+    chosen = await open({ directory: true, multiple: false });
   } catch (error) {
-    output.textContent = `Could not start DiskInventoryY · ${String(error)}`;
+    ui.output.textContent = String(error);
+  } finally {
+    choosing = false;
+    renderControls();
+  }
+  if (chosen) resetViewAndScan(chosen);
+};
+ui.stop.onclick = async () => {
+  ui.stop.disabled = true;
+  try {
+    const stopped = await invoke<boolean>("cancel_scan", { scanId });
+    if (!stopped && scanning) ui.stop.disabled = false;
+  } catch (error) {
+    ui.output.textContent = String(error);
+    if (scanning) ui.stop.disabled = false;
+  }
+};
+ui.rescan.onclick = () => {
+  if (view) void scanDirectory(view.path, view.scope);
+};
+ui.back.onclick = goBack;
+ui.scope.onchange = () => {
+  saveSetting(scopePreference, selectedScope());
+  if (view) resetViewAndScan(view.path);
+};
+ui.metric.onchange = () => {
+  saveSetting(metricPreference, ui.metric.value);
+  if (view) resetViewAndScan(view.path);
+};
+ui.cloud.onchange = () => {
+  if (view) resetViewAndScan(view.path);
+};
+
+function filterResults() {
+  if (view) view.page = 0;
+  renderRows();
+  ui.rows.scrollTop = 0;
+}
+
+function clearFilter() {
+  ui.filter.value = "";
+  ui.filter.focus();
+  filterResults();
+}
+
+ui.filter.oninput = filterResults;
+ui.clear.onclick = clearFilter;
+ui.prev.onclick = () => changePage(-1);
+ui.next.onclick = () => changePage(1);
+function changePage(direction: number) {
+  if (!view) return;
+  view.page += direction;
+  renderRows();
+  ui.rows.scrollTop = 0;
+  if ((direction < 0 ? ui.prev : ui.next).disabled) (direction < 0 ? ui.next : ui.prev).focus();
+}
+
+ui.itemDialog.addEventListener("close", () => void handleItemAction());
+element("access-btn").onclick = () => {
+  ui.accessDialog.returnValue = "";
+  ui.accessDialog.showModal();
+};
+ui.accessDialog.addEventListener("close", async () => {
+  if (ui.accessDialog.returnValue !== "settings") return;
+  try { await invoke("open_disk_access"); }
+  catch (error) { ui.output.textContent = String(error); }
+});
+
+document.addEventListener("keydown", event => {
+  if (ui.accessDialog.open || ui.itemDialog.open) return;
+  if (event.metaKey && event.key.toLowerCase() === "f") {
+    event.preventDefault();
+    ui.filter.focus();
+    ui.filter.select();
+  } else if (event.key === "Escape" && document.activeElement === ui.filter && ui.filter.value) {
+    event.preventDefault();
+    clearFilter();
+  } else if ((event.metaKey && event.key === "ArrowLeft") || (event.key === "Escape" && document.activeElement !== ui.filter)) {
+    if (history.length) {
+      event.preventDefault();
+      goBack();
+    }
   }
 });
+
+renderView();
+void updateCapacity("/");

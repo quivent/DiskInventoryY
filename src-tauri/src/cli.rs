@@ -53,6 +53,10 @@ enum Commands {
         #[arg(default_value = ".")]
         path: PathBuf,
 
+        /// Measure development artifact folders only
+        #[arg(long)]
+        artifacts: bool,
+
         /// Number of largest items to show
         #[arg(short = 'n', long, default_value = "20")]
         top: usize,
@@ -104,6 +108,10 @@ enum Commands {
         /// Directory to scan
         #[arg(default_value = ".")]
         path: PathBuf,
+
+        /// Measure development artifact folders only
+        #[arg(long)]
+        artifacts: bool,
 
         /// Number of items to show
         #[arg(short = 'n', long, default_value = "10")]
@@ -592,6 +600,7 @@ fn interrupt_flag() -> io::Result<Arc<AtomicBool>> {
 }
 
 struct ScanOptions {
+    artifacts: bool,
     count: Option<usize>,
     min_size: u64,
     depth: usize,
@@ -628,6 +637,7 @@ fn run_scan(path: PathBuf, options: ScanOptions) -> io::Result<bool> {
         max_children,
         retain_file_entries: !options.dirs_only,
         include_cloud: options.include_cloud,
+        artifacts_only: options.artifacts,
         metric: options.metric,
         ..Default::default()
     });
@@ -771,6 +781,7 @@ fn main() {
     match cli.command {
         Some(Commands::Scan {
             path,
+            artifacts,
             top,
             all,
             min_size,
@@ -791,6 +802,7 @@ fn main() {
             finish_scan(
                 path,
                 ScanOptions {
+                    artifacts,
                     count: (!all).then_some(top),
                     min_size,
                     depth,
@@ -810,6 +822,7 @@ fn main() {
         }
         Some(Commands::Top {
             path,
+            artifacts,
             count,
             depth,
             json,
@@ -819,6 +832,7 @@ fn main() {
             finish_scan(
                 path,
                 ScanOptions {
+                    artifacts,
                     count: Some(count),
                     min_size: 0,
                     depth,
@@ -841,6 +855,7 @@ fn main() {
             finish_scan(
                 cli.path,
                 ScanOptions {
+                    artifacts: false,
                     count: Some(20),
                     min_size: 0,
                     depth: 1,

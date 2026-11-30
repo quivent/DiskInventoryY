@@ -819,7 +819,7 @@ dependencies = [
 
 [[package]]
 name = "disk-inventory-y"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -830,6 +830,8 @@ dependencies = [
  "indicatif",
  "notify",
  "num_cpus",
+ "objc2",
+ "objc2-foundation",
  "serde",
  "serde_json",
  "tauri",

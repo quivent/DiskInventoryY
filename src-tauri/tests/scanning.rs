@@ -93,6 +93,71 @@ fn cancellation_returns_a_marked_partial_result() {
 }
 
 #[test]
+fn artifact_sweep_returns_outermost_matches_and_sizes_only_their_contents() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    let artifacts = [
+        "projects/client/node_modules",
+        "projects/service/__pycache__",
+        "projects/service/.ruff_cache",
+        "projects/rust/deeper/target",
+        "projects/other/targets",
+        "go/pkg/mod",
+        "projects/go-app/vendor",
+        "Library/Developer/Xcode/DerivedData",
+        "Library/Caches/go-build",
+    ];
+    let mut expected_total = 0;
+    for artifact in artifacts {
+        let path = root.join(artifact);
+        fs::create_dir_all(&path).unwrap();
+        let payload = path.join("payload");
+        fs::write(&payload, vec![17; 4096]).unwrap();
+        expected_total += allocated_size(&fs::metadata(payload).unwrap());
+    }
+    fs::write(
+        root.join("projects/go-app/go.mod"),
+        "module example.com/test\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("projects/unrelated/vendor")).unwrap();
+    fs::write(
+        root.join("projects/unrelated/vendor/payload"),
+        vec![42; 8192],
+    )
+    .unwrap();
+    fs::write(root.join("projects/service/target"), vec![42; 8192]).unwrap();
+    symlink(root, root.join("projects/service/loop")).unwrap();
+    symlink(root.join("projects/unrelated"), root.join("node_modules")).unwrap();
+
+    let nested = root.join("projects/client/node_modules/pkg/node_modules");
+    fs::create_dir_all(&nested).unwrap();
+    let original = nested.join("original");
+    fs::write(&original, vec![13; 8192]).unwrap();
+    fs::hard_link(&original, root.join("projects/rust/deeper/target/link")).unwrap();
+    fs::hard_link(&original, root.join("outside-link")).unwrap();
+    let shared_bytes = allocated_size(&fs::metadata(&original).unwrap());
+    expected_total += shared_bytes;
+
+    let result = report(root, &["--artifacts", "--all"]);
+    assert_eq!(result["errors"], 0);
+    assert_eq!(result["total_size"], expected_total);
+    assert_eq!(result["total_files"], artifacts.len() + 1);
+    let rows = result["entries"].as_array().unwrap();
+    assert_eq!(rows.len(), artifacts.len());
+    for artifact in artifacts {
+        assert!(rows
+            .iter()
+            .any(|row| row["path"] == root.join(artifact).to_str().unwrap()));
+    }
+    assert_eq!(rows[0]["path"], root.join(artifacts[0]).to_str().unwrap());
+
+    let selected = report(&root.join(artifacts[0]), &["--artifacts", "--all"]);
+    assert_eq!(selected["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(selected["total_size"], rows[0]["size"]);
+}
+
+#[test]
 fn hard_links_have_one_stable_owner_even_with_depth_and_row_limits() {
     let fixture = Fixture::new();
     let root = &fixture.0;

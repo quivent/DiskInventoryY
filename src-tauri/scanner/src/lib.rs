@@ -53,6 +53,7 @@
 mod scanner;
 
 pub use scanner::{
-    allocated_size, format_size, get_disk_info, is_cloud_provider_root, scan_root, DiskInfo,
-    DiskScanner, ProgressSnapshot, ScanConfig, ScanProgress, ScanResult, SizeMetric, TopologyNode,
+    allocated_size, format_size, get_disk_info, is_artifact_dir, is_cloud_provider_root, scan_root,
+    DiskInfo, DiskScanner, ProgressSnapshot, ScanConfig, ScanProgress, ScanResult, SizeMetric,
+    TopologyNode,
 };

@@ -32,7 +32,7 @@
 
 ## 🎯 Overview
 
-DiskInventoryY scans a volume or folder on macOS and updates the treemap as top-level folders finish. Browse or filter the full immediate listing, open a folder to inspect its contents, or reveal an item in Finder. Cancel a scan to inspect the partial results.
+DiskInventoryY shows free space at launch. Choose **Scan Disk** or **Choose Folder…** to start. The treemap and results update as directories finish, and **Stop Scan** leaves the partial results available to inspect. Open a folder to see its contents, use **Back** to return, or use **⌘F** to filter the current results.
 
 ### Reading the measurements
 
@@ -43,6 +43,10 @@ DiskInventoryY scans a volume or folder on macOS and updates the treemap as top-
 | **Free** | Available capacity reported by the selected filesystem. |
 
 On macOS, the disk scan starts at the writable Data volume. Folder scans stay on the selected filesystem. The app and CLI report inaccessible items, measurement errors, and mount boundaries. Ancestor scans skip iCloud Drive and other File Provider roots in user Libraries by default because enumerating remote entries can take much longer than reading local metadata. The results report the skipped folders. Select one directly or use **Include cloud folders** in the app or `--include-cloud` with `diy scan` and `diy top` to include them.
+
+Choose **Artifacts only** to find and size development folders across the selected location. Matches include `node_modules`, Python caches and virtual environments, conventional Go dependency stores and build caches, Cargo caches, `target` and `targets`, and Xcode Derived Data. An outermost match covers its entire subtree. Results show paths so you can distinguish folders with the same name.
+
+Use **Reveal** to locate a result in Finder or open its **⋯** actions to copy the path. In **Artifacts only**, eligible local folders in your home directory can be moved to the macOS Trash after confirmation. The view rescans after the move, and you can restore the folder from Finder’s Trash.
 
 ## 📦 Build and run
 
@@ -61,7 +65,7 @@ To package a local macOS app, run this from the checkout.
 npm run tauri build -- --bundles app
 ```
 
-The local app bundle is `src-tauri/target/release/bundle/macos/DiskInventoryY.app`. Grant the app Full Disk Access in System Settings if you want it to scan protected folders. Terminal needs its own access for CLI scans.
+The local app bundle is `src-tauri/target/release/bundle/macos/DiskInventoryY.app`. For protected folders, use **Disk Access…** to open System Settings, enable Full Disk Access for DiskInventoryY, then reopen the app. Terminal needs its own access for CLI scans.
 
 ### Command line
 
@@ -71,6 +75,7 @@ cargo build --locked --release --manifest-path src-tauri/Cargo.toml --bin diy
 diy=src-tauri/target/release/diy
 "$diy" scan ~/Downloads --dirs-only
 "$diy" scan ~/Library/Caches --unshared --json
+"$diy" scan ~/Projects --artifacts --all
 "$diy" top ~ --count 15 --depth 3
 "$diy" watch ~/Downloads --interval 5
 ```
@@ -81,6 +86,7 @@ diy=src-tauri/target/release/diy
 
 ```sh
 npm run build
+npm test
 cargo test --release --locked --manifest-path src-tauri/Cargo.toml
 ```
 

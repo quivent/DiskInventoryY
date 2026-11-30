@@ -4,7 +4,7 @@
 //! into any Rust application, including Tauri apps.
 
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::fs::Metadata;
 use std::io;
@@ -350,6 +350,8 @@ pub struct ScanConfig {
     pub retain_file_entries: bool,
     /// Traverse filesystem-provider roots discovered beneath the chosen folder.
     pub include_cloud: bool,
+    /// Report and measure only the outermost matching development artifact folders.
+    pub artifacts_only: bool,
     pub metric: SizeMetric,
 }
 
@@ -364,6 +366,7 @@ impl Default for ScanConfig {
             retain_all_root_entries: false,
             retain_file_entries: true,
             include_cloud: false,
+            artifacts_only: false,
             metric: SizeMetric::Allocated,
         }
     }
@@ -469,8 +472,8 @@ impl DiskScanner {
         self.scan_with(root, &AtomicBool::new(false), |_, _| {})
     }
 
-    /// Streams each completed top-level directory. The returned tree includes
-    /// the files and the partial results discovered before cancellation.
+    /// Streams each completed top-level directory or artifact. The returned tree
+    /// includes partial results discovered before cancellation.
     pub fn scan_with(
         &self,
         root: PathBuf,
@@ -504,11 +507,19 @@ impl DiskScanner {
         self.progress.bytes_found.store(0, Ordering::Relaxed);
         self.progress.errors.store(0, Ordering::Relaxed);
         self.progress.running.store(true, Ordering::Relaxed);
-        let mut tree = pool.install(|| scan_directory(root, 0, &state, &on_directory));
+        let mut tree = pool.install(|| {
+            if self.config.artifacts_only {
+                scan_artifacts(root, &state, &on_directory)
+            } else {
+                scan_directory(root, 0, &state, &on_directory)
+            }
+        });
         account_for_hard_links(&mut tree, &state);
         self.progress.running.store(false, Ordering::Relaxed);
 
-        if let Some(pct) = self.config.coverage_pct {
+        if self.config.artifacts_only {
+            tree.children.sort_unstable_by(child_rank);
+        } else if let Some(pct) = self.config.coverage_pct {
             tree.apply_coverage(pct);
         } else if let Some(threshold) = self.config.threshold {
             tree.apply_threshold(threshold);
@@ -618,14 +629,29 @@ fn account_for_hard_links(tree: &mut TopologyNode, state: &ScanState<'_>) {
         .lock()
         .unwrap_or_else(|error| error.into_inner());
     let mut links_by_directory: HashMap<PathBuf, Vec<HardLink>> = HashMap::new();
+    let artifact_roots = state.config.artifacts_only.then(|| {
+        tree.children
+            .iter()
+            .map(|child| child.path.as_path())
+            .collect::<HashSet<_>>()
+    });
     for owner in owners.drain().map(|(_, owner)| owner) {
         let parent = owner.path.parent().unwrap_or(&tree.path);
-        let depth = parent.components().count() - tree.path.components().count();
-        let limit = state.config.max_depth;
-        let directory = if limit > 0 && depth > limit {
-            parent.ancestors().nth(depth - limit).unwrap_or(&tree.path)
+        let directory = if let Some(roots) = &artifact_roots {
+            // Artifact results are flat, so attribute each inode to the
+            // displayed artifact containing its winning path.
+            let Some(root) = parent.ancestors().find(|ancestor| roots.contains(ancestor)) else {
+                continue;
+            };
+            root
         } else {
-            parent
+            let depth = parent.components().count() - tree.path.components().count();
+            let limit = state.config.max_depth;
+            if limit > 0 && depth > limit {
+                parent.ancestors().nth(depth - limit).unwrap_or(&tree.path)
+            } else {
+                parent
+            }
         };
         links_by_directory
             .entry(directory.to_path_buf())
@@ -662,7 +688,8 @@ fn settle_directory_links(
         count += child_count;
     }
     let limit = state.config.child_limit(depth);
-    let display_files = state.config.retain_file_entries
+    let display_files = !state.config.artifacts_only
+        && state.config.retain_file_entries
         && limit != Some(0)
         && (state.config.max_depth == 0 || depth < state.config.max_depth);
     for owner in links_by_directory.remove(&node.path).into_iter().flatten() {
@@ -684,8 +711,146 @@ fn settle_directory_links(
     node.file_count += count;
     node.size_human = format_size(node.size);
     node.pending_hard_links = false;
-    trim_children(node, limit);
+    if !state.config.artifacts_only {
+        trim_children(node, limit);
+    }
     (size, count)
+}
+
+pub fn is_artifact_dir(path: &Path) -> bool {
+    match path.file_name().and_then(|name| name.to_str()) {
+        Some(
+            "node_modules"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".mypy_cache"
+            | ".ruff_cache"
+            | ".pytype"
+            | ".tox"
+            | ".nox"
+            | ".venv"
+            | "target"
+            | "targets"
+            | "go-build"
+            | "DerivedData"
+            | "ModuleCache.noindex"
+            | "SDKStatCaches.noindex"
+            | ".next"
+            | ".nuxt"
+            | ".turbo"
+            | ".parcel-cache"
+            | ".vite"
+            | ".svelte-kit"
+            | ".gradle"
+            | ".build",
+        ) => true,
+        Some("venv") => path.join("pyvenv.cfg").is_file(),
+        Some("vendor") => path.parent().is_some_and(|parent| {
+            parent.join("go.mod").is_file() || parent.join("go.work").is_file()
+        }),
+        Some("mod") => path.ends_with("go/pkg/mod"),
+        Some("registry" | "git") => {
+            path.ends_with(".cargo/registry") || path.ends_with(".cargo/git")
+        }
+        Some("cache") => path.ends_with(".yarn/cache") || path.ends_with(".angular/cache"),
+        Some("_cacache") => path.ends_with(".npm/_cacache"),
+        Some("pip" | "uv") => {
+            path.ends_with("Library/Caches/pip")
+                || path.ends_with("Library/Caches/uv")
+                || path.ends_with(".cache/pip")
+                || path.ends_with(".cache/uv")
+        }
+        Some("store") => {
+            path.ends_with("Library/pnpm/store") || path.ends_with(".local/share/pnpm/store")
+        }
+        Some("com.apple.dt.Xcode") => path.ends_with("Library/Caches/com.apple.dt.Xcode"),
+        Some(name) => name.starts_with("cmake-build-"),
+        None => false,
+    }
+}
+
+fn scan_artifacts(
+    path: PathBuf,
+    state: &ScanState<'_>,
+    on_directory: &(impl Fn(&TopologyNode, ProgressSnapshot) + Sync),
+) -> TopologyNode {
+    let name = path
+        .file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned();
+    let mut root = TopologyNode::new_dir(name, path);
+    root.dir_count = 0;
+    root.children = discover_artifacts(&root.path, state, on_directory);
+    for child in &root.children {
+        root.size += child.size;
+        root.file_count += child.file_count;
+        root.dir_count += child.dir_count;
+        root.pending_hard_links |= child.pending_hard_links;
+    }
+    root.size_human = format_size(root.size);
+    root
+}
+
+fn discover_artifacts(
+    path: &Path,
+    state: &ScanState<'_>,
+    on_directory: &(impl Fn(&TopologyNode, ProgressSnapshot) + Sync),
+) -> Vec<TopologyNode> {
+    if state.cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    if is_artifact_dir(path) {
+        let artifact = scan_directory(path.to_path_buf(), 1, state, on_directory);
+        if artifact.dir_count > 0 {
+            on_directory(&artifact, state.progress.snapshot());
+            return vec![artifact];
+        }
+        return Vec::new();
+    }
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(_) => {
+            state.progress.errors.fetch_add(1, Ordering::Relaxed);
+            return Vec::new();
+        }
+    };
+    let visited = state.progress.dirs_scanned.fetch_add(1, Ordering::Relaxed);
+    if visited % 128 == 0 {
+        if let Ok(mut current) = state.progress.current_path.lock() {
+            *current = path.to_string_lossy().into_owned();
+        }
+    }
+    let mut directories = Vec::new();
+    for entry in entries {
+        if state.cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let directory = entry.and_then(|entry| {
+            if entry.file_type()?.is_dir() {
+                Ok(Some((entry.path(), entry.metadata()?.dev())))
+            } else {
+                Ok(None)
+            }
+        });
+        match directory {
+            Ok(Some((_, device))) if device != state.device => {
+                state.skipped_mounts.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(Some((path, _))) if !state.config.include_cloud && is_cloud_provider_root(&path) => {
+                state.skipped_cloud_folders.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(Some((path, _))) => directories.push(path),
+            Ok(None) => (),
+            Err(_) => {
+                state.progress.errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+    directories
+        .into_par_iter()
+        .flat_map_iter(|path| discover_artifacts(&path, state, on_directory))
+        .collect()
 }
 
 fn scan_directory(
@@ -704,7 +869,8 @@ fn scan_directory(
         node.dir_count = 0;
         return node;
     }
-    let retain_children = state.config.max_depth == 0 || depth < state.config.max_depth;
+    let retain_children = !state.config.artifacts_only
+        && (state.config.max_depth == 0 || depth < state.config.max_depth);
     let limit = state.config.child_limit(depth);
     let retain_files = retain_children && state.config.retain_file_entries && limit != Some(0);
     let mut file_count = 0;

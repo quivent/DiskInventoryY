@@ -3,71 +3,116 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <title>DiskInventoryY</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <div id="app">
-      <div id="progress-container" class="progress-container-top hidden">
-        <div class="progress-bar-top-bg">
-          <div class="progress-bar-top scanning-indicator"></div>
+      <header class="toolbar">
+        <h1>DiskInventoryY</h1>
+        <div class="scan-actions">
+          <label class="sr-only" for="scan-scope">Scan scope</label>
+          <select id="scan-scope">
+            <option value="all">All files</option>
+            <option value="artifacts">Artifacts only</option>
+          </select>
+          <button id="choose-btn" type="button">Choose Folder…</button>
+          <button id="disk-btn" class="primary" type="button">Scan Disk</button>
+          <button id="cancel-btn" type="button" hidden>Stop Scan</button>
         </div>
-        <div class="progress-info">
-          <span id="progress-label" class="progress-label">Scanning…</span>
-          <span id="progress-detail" class="progress-detail-inline"></span>
-        </div>
-      </div>
-
-      <header>
-        <div class="header-row">
-          <div class="title-section">
-            <h1>DiskInventoryY</h1>
-          </div>
-          <div class="controls">
-            <select id="metric" aria-label="Size measurement" title="Allocated totals may count shared blocks more than once. APFS unshared sizes exclude shared blocks.">
-              <option value="allocated">Allocated</option>
-              <option value="unshared">APFS unshared</option>
-            </select>
-            <label class="cloud-option" title="Include iCloud Drive and other File Provider folders. These folders can take longer to enumerate.">
-              <input id="include-cloud" type="checkbox" /> Include cloud folders
-            </label>
-            <button id="disk-btn" type="button">Scan Disk</button>
-            <button id="choose-btn" type="button">Choose Folder…</button>
-            <button id="scan-btn" type="button" disabled>Rescan</button>
-            <button id="cancel-btn" type="button" disabled>Cancel</button>
-          </div>
-        </div>
-        <div id="stats" class="stats">Starting up...</div>
       </header>
 
       <main>
-        <div class="path-row">
-          <button id="back-btn" type="button" disabled>Back</button>
-          <div id="current-path" class="current-path"></div>
-        </div>
-        <div id="output" class="output" role="status"></div>
-
-        <div class="legend">
-          <span class="legend-item"><span class="legend-dot" style="background:#8cc0eb"></span>&lt;1MB</span>
-          <span class="legend-item"><span class="legend-dot" style="background:#4d94d9"></span>1MB+</span>
-          <span class="legend-item"><span class="legend-dot" style="background:#2e73bf"></span>100MB+</span>
-          <span class="legend-item"><span class="legend-dot" style="background:#1a4d99"></span>1GB+</span>
-          <span class="legend-item"><span class="legend-dot" style="background:#0f2e73"></span>10GB+</span>
-        </div>
-
-        <canvas id="treemap-canvas" class="treemap-canvas" aria-hidden="true"></canvas>
-        <section class="inventory" aria-label="Scan results">
-          <input id="filter" type="search" aria-label="Filter current folder results" placeholder="Filter current results" />
-          <ul id="inventory-rows" hidden></ul>
-          <nav id="result-pager" aria-label="Result pages" hidden>
-            <button id="results-prev" type="button">Previous</button>
-            <span id="result-range" aria-live="polite"></span>
-            <button id="results-next" type="button">Next</button>
-          </nav>
+        <section class="overview" aria-label="Disk and scan status">
+          <div class="capacity">
+            <div class="capacity-text"><strong id="disk-free">—</strong><span id="disk-total"></span></div>
+            <meter id="disk-meter" min="0" max="1" value="0" aria-label="Disk space used" hidden></meter>
+          </div>
+          <div class="scan-feedback">
+            <div id="output" role="status"></div>
+            <div id="progress" class="progress" hidden>
+              <progress aria-label="Scan in progress"></progress>
+              <span id="progress-detail"></span>
+            </div>
+          </div>
+          <label class="cloud-option" title="Include iCloud Drive and other File Provider folders"><input id="include-cloud" type="checkbox" /> Cloud folders</label>
+          <button id="access-btn" type="button">Disk Access…</button>
         </section>
-        <div id="tooltip" class="tooltip"></div>
+
+        <section class="map-panel" aria-label="Disk usage treemap">
+          <div class="map-toolbar">
+            <button id="back-btn" class="icon-button" type="button" aria-label="Back" title="Back" disabled><span class="chevron left" aria-hidden="true"></span></button>
+            <span id="current-path" class="current-path">Disk</span>
+            <div id="map-legend" class="map-legend" role="group" aria-label="Top-level treemap color scale" hidden>
+              <span><i></i>&lt;1 MiB</span>
+              <span><i></i>1 MiB+</span>
+              <span><i></i>100 MiB+</span>
+              <span><i></i>1 GiB+</span>
+              <span><i></i>10 GiB+</span>
+            </div>
+            <label class="sr-only" for="metric">Size measurement</label>
+            <select id="metric" title="Allocated may include shared blocks. APFS unshared measures blocks exclusive to each file.">
+              <option value="allocated">Allocated</option>
+              <option value="unshared">APFS unshared</option>
+            </select>
+            <button id="rescan-btn" type="button" disabled>Rescan</button>
+          </div>
+          <div class="map-stage">
+            <canvas id="treemap-canvas" aria-hidden="true"></canvas>
+            <div id="map-empty" class="map-empty">
+              <strong id="map-title">See what’s taking up space</strong>
+              <p id="map-description">Scan the disk or choose a folder.</p>
+            </div>
+          </div>
+        </section>
+
+        <section class="inventory" aria-label="Scan results">
+          <div class="inventory-toolbar">
+            <div class="inventory-filter">
+              <span class="filter-icon" aria-hidden="true"></span>
+              <input id="filter" type="search" aria-label="Filter results" placeholder="Filter results" />
+              <button id="filter-clear" class="icon-button" type="button" aria-label="Clear filter" title="Clear filter" hidden>×</button>
+            </div>
+            <span id="result-range" role="status"></span>
+            <nav id="result-pager" aria-label="Result pages" hidden>
+              <button id="results-prev" class="icon-button" type="button" aria-label="Previous page" title="Previous page"><span class="chevron left" aria-hidden="true"></span></button>
+              <button id="results-next" class="icon-button" type="button" aria-label="Next page" title="Next page"><span class="chevron" aria-hidden="true"></span></button>
+            </nav>
+          </div>
+          <ul id="inventory-rows" hidden></ul>
+        </section>
       </main>
     </div>
-    <script type="module" src="/main.ts"></script>
+
+    <div id="tooltip" class="tooltip" aria-hidden="true" hidden>
+      <strong id="tooltip-name"></strong>
+      <span id="tooltip-size"></span>
+      <span id="tooltip-path"></span>
+    </div>
+
+    <dialog id="item-actions" aria-labelledby="item-title">
+      <form method="dialog">
+        <h2 id="item-title">Item actions</h2>
+        <p id="item-path" class="dialog-path"></p>
+        <div class="dialog-buttons">
+          <button value="cancel" autofocus>Done</button>
+          <button value="reveal">Reveal</button>
+          <button value="copy">Copy Path</button>
+          <button value="trash" class="danger" id="trash-btn" hidden>Move to Trash…</button>
+        </div>
+      </form>
+    </dialog>
+    <dialog id="scan-access" aria-labelledby="access-title">
+      <form method="dialog">
+        <h2 id="access-title">Full Disk Access</h2>
+        <p>For a complete disk scan, enable DiskInventoryY in System Settings, then reopen the app.</p>
+        <div class="dialog-buttons">
+          <button value="cancel" autofocus>Done</button>
+          <button value="settings" class="primary">Open System Settings</button>
+        </div>
+      </form>
+    </dialog>
+    <script type="module" src="main.ts"></script>
   </body>
 </html>

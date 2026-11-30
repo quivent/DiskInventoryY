@@ -1,5 +1,6 @@
 //! Tauri commands for DiskInventoryY.
 
+mod item_actions;
 pub mod types;
 
 pub use disk_scanner::{DiskScanner, ScanConfig, ScanResult, TopologyNode};
@@ -14,7 +15,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
 #[derive(Default)]
 struct ActiveScan(Arc<Mutex<Option<(u32, Arc<AtomicBool>)>>>);
@@ -113,12 +115,82 @@ async fn reveal_in_finder(path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn open_disk_access() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(item_actions::open_disk_access)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn copy_path(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || item_actions::copy_path(&path))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn can_trash_artifact(app: AppHandle, path: PathBuf) -> bool {
+    let Ok(home) = app.path().home_dir() else {
+        return false;
+    };
+    tauri::async_runtime::spawn_blocking(move || item_actions::user_artifact(&path, &home).is_ok())
+        .await
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+async fn trash_artifact(
+    app: AppHandle,
+    active: State<'_, ActiveScan>,
+    path: PathBuf,
+) -> Result<bool, String> {
+    let home = app.path().home_dir().map_err(|error| error.to_string())?;
+    let active = Arc::clone(&active.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (path, before) = item_actions::user_artifact(&path, &home)?;
+        let name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy();
+        let confirmed = app
+            .dialog()
+            .message(format!(
+                "{}\n\nYou can restore this folder from the Trash.",
+                path.display()
+            ))
+            .title(format!("Move “{name}” to Trash?"))
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom(
+                "Move to Trash".into(),
+                "Cancel".into(),
+            ))
+            .blocking_show();
+        if !confirmed {
+            return Ok(false);
+        }
+        let scan = active.lock().unwrap_or_else(|error| error.into_inner());
+        if scan.is_some() {
+            return Err("Stop the current scan before moving artifacts to Trash".into());
+        }
+        let (path, after) = item_actions::user_artifact(&path, &home)?;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            return Err("The folder changed. Rescan before moving it to Trash.".into());
+        }
+        item_actions::move_to_trash(&path)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 async fn scan_streaming(
     app: AppHandle,
     active: State<'_, ActiveScan>,
     path: String,
     unshared: bool,
     include_cloud: bool,
+    artifacts_only: bool,
     scan_id: u32,
 ) -> Result<ScanResult, String> {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -140,6 +212,7 @@ async fn scan_streaming(
             max_children: Some(40),
             retain_all_root_entries: true,
             include_cloud,
+            artifacts_only,
             metric: if unshared {
                 SizeMetric::Unshared
             } else {
@@ -209,7 +282,11 @@ pub fn run() {
             cancel_scan,
             scan_streaming,
             get_disk_info,
-            reveal_in_finder
+            reveal_in_finder,
+            open_disk_access,
+            copy_path,
+            can_trash_artifact,
+            trash_artifact
         ])
         .run(tauri::generate_context!())
         .expect("error while running DiskInventoryY");
