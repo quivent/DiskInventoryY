@@ -43,6 +43,7 @@ export function parseScan(report) {
   const prefix = base === '/' ? base : base + '/';
   const root = {
     name: base.split('/').pop() || '/',
+    path: base,
     kind: 'directory',
     size: count(report.total_size, 'total_size'),
     children: [],
@@ -71,7 +72,23 @@ export function parseScan(report) {
     if (!entry || typeof entry.is_directory !== 'boolean')
       invalid('Each entry must declare whether it is a directory.');
     const path = checkPath(entry.path);
-    if (path === base || !path.startsWith(prefix))
+    if (path === base) {
+      // An artifact sweep of an artifact folder emits the folder itself as its only row.
+      if (!entry.is_directory || report.entries.length !== 1)
+        invalid('A row for the scanned folder must be the report’s only directory entry.');
+      if (count(entry.size, 'entry size') !== root.size)
+        invalid('The scanned folder entry size must match the report total.');
+      if (entry.files !== undefined) {
+        root.files = count(entry.files, 'file count');
+        if (root.scan.files !== undefined && root.files !== root.scan.files)
+          invalid('The scanned folder entry file count must match the report total.');
+        root.scan.files ??= root.files;
+      }
+      root.unreadable = entry.unreadable === true;
+      root.artifact = true;
+      continue;
+    }
+    if (!path.startsWith(prefix))
       invalid('Every entry must be inside the scanned folder.');
     const components = path.slice(prefix.length).split('/');
     if (components.length > depthLimit) invalid('Choose a report with paths at most 64 levels deep.');
@@ -107,7 +124,8 @@ export function parseScan(report) {
     if (!Number.isSafeInteger(known)) invalid('The combined file sizes exceed JavaScript’s exact integer range.');
     if (node.inferred) node.size = known;
     if (known > node.size) invalid('The listed children exceed their measured folder size.');
-    if (known < node.size) {
+    const unlistedArtifact = node.artifact && (node.scan.files > 0 || node.scan.directories > 1);
+    if (known < node.size || unlistedArtifact) {
       add(node, { name: 'Unlisted contents', size: node.size - known, kind: 'unlisted' });
     }
     node.children.sort((a, b) => b.size - a.size || a.name.localeCompare(b.name));

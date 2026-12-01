@@ -12,8 +12,20 @@
     <a class="identity" href="../"><img src="./icon.png" width="35" height="35" alt=""><span>DiskInventory<span class="brand-y">Y</span></span></a>
     <span class="mast-divider" aria-hidden="true"></span>
     <h1>Disk terrain</h1>
-    <div class="volume-actions"><button type="button" id="sample" hidden>Sample volume</button><button type="button" id="open-scan" title="Open a DiskInventoryY scan --json report from this device">Open scan…</button><input hidden id="scan-file" type="file" accept=".json,application/json"></div>
+    <div class="volume-actions" aria-label="Scan and volume controls" role="group">
+      <button type="button" class="primary" id="choose-folder">Choose folder…</button>
+      <input hidden id="folder-files" type="file" webkitdirectory multiple>
+      <button type="button" id="rescan" hidden>Rescan</button>
+      <button type="button" id="stop-scan" hidden>Stop scan</button>
+      <button type="button" id="open-scan" title="Open a DiskInventoryY scan report (JSON)">Open report…</button>
+      <input hidden id="scan-file" type="file" accept=".json,application/json">
+      <button type="button" id="sample" hidden>Sample volume</button>
+    </div>
   </header>
+  <div class="scan-feedback">
+    <progress hidden id="scan-progress" aria-label="Folder scan progress"></progress>
+    <p id="scan-progress-detail" role="status"></p>
+  </div>
   <main class="workspace">
     <section class="viewer" aria-label="Interactive disk terrain">
       <div class="location">
@@ -37,9 +49,18 @@
       <div class="selection">
         <h2 id="node-name">Disk inventory</h2>
         <div class="size-wrap"><span id="node-size">—</span></div>
+        <p id="selection-detail"></p><button type="button" id="copy-path">Copy path</button>
       </div>
-      <h3 class="contents-heading" id="contents-title">Folder contents</h3>
-      <div id="entries" aria-label="Folder contents"></div>
+      <div class="result-controls">
+        <label class="search-label" for="search">Search this folder</label>
+        <input id="search" type="search" placeholder="Name or path" autocomplete="off" spellcheck="false">
+        <label class="artifact-filter"><input id="artifacts-only" type="checkbox"> Artifacts only</label>
+      </div>
+      <div class="results-head">
+        <h3 class="contents-heading" id="contents-title">Folder contents</h3>
+        <p id="results-summary" role="status"></p>
+      </div>
+      <div id="entries" aria-labelledby="contents-title"></div>
       <p class="legend">Sample volume · Each footprint represents allocated bytes. Buildings are files. Their shared platforms are folders.</p>
       <p id="status" role="status" aria-live="polite"></p>
     </aside>
