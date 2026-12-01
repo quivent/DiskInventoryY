@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101822">
+  <title>DiskInventoryY · Disk terrain</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="mast">
+    <a class="identity" href="../"><img src="./icon.png" width="35" height="35" alt=""><span>DiskInventory<span class="brand-y">Y</span></span></a>
+    <span class="mast-divider" aria-hidden="true"></span>
+    <h1>Disk terrain</h1>
+    <div class="volume-actions"><button type="button" id="sample" hidden>Sample volume</button><button type="button" id="open-scan" title="Open a DiskInventoryY scan --json report from this device">Open scan…</button><input hidden id="scan-file" type="file" accept=".json,application/json"></div>
+  </header>
+  <main class="workspace">
+    <section class="viewer" aria-label="Interactive disk terrain">
+      <div class="location">
+        <button class="back" id="ascend" type="button" aria-label="Back to parent folder" title="Back to parent folder"><span aria-hidden="true">←</span> Back</button>
+        <nav id="breadcrumbs" aria-label="Folder path"></nav>
+      </div>
+      <div class="scene">
+        <canvas id="world" tabindex="0" aria-label="Interactive disk treemap" aria-describedby="gestures keys">Explore the folder contents in the inspector.</canvas>
+        <div class="corner tl" aria-hidden="true"></div><div class="corner tr" aria-hidden="true"></div>
+        <div class="corner bl" aria-hidden="true"></div><div class="corner br" aria-hidden="true"></div>
+        <div class="tour-tools"><button id="tour" type="button">Tour folders</button><button hidden id="tour-next" type="button">Next →</button></div>
+        <p id="keys">Arrow keys to orbit · + / − to zoom</p>
+      </div>
+      <div class="view-tools">
+        <p id="gestures"><span class="pointer-hint">Click to inspect</span><span class="touch-hint">Tap to inspect</span><i>·</i><span>Drag to orbit</span><i>·</i><span class="pointer-hint">Scroll to zoom</span><span class="touch-hint">Pinch to zoom</span></p>
+        <button id="reset" type="button" title="Reset camera view"><span aria-hidden="true">↺</span> Reset view</button>
+      </div>
+    </section>
+    <aside class="inspector" aria-label="Disk inspector">
+      <div class="inspect-head"><span class="marker" aria-hidden="true"></span> Inspector</div>
+      <div class="selection">
+        <h2 id="node-name">Disk inventory</h2>
+        <div class="size-wrap"><span id="node-size">—</span></div>
+      </div>
+      <h3 class="contents-heading" id="contents-title">Folder contents</h3>
+      <div id="entries" aria-label="Folder contents"></div>
+      <p class="legend">Sample volume · Each footprint represents allocated bytes. Buildings are files. Their shared platforms are folders.</p>
+      <p id="status" role="status" aria-live="polite"></p>
+    </aside>
+  </main>
+  <script type="module" src="./main.js"></script>
+</body>
+</html>
