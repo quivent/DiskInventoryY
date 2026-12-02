@@ -106,6 +106,8 @@ fn artifact_sweep_returns_outermost_matches_and_sizes_only_their_contents() {
         "projects/go-app/vendor",
         "Library/Developer/Xcode/DerivedData",
         "Library/Caches/go-build",
+        ".cargo/managed-build-cache",
+        ".cargo/tauri-build-cache",
     ];
     let mut expected_total = 0;
     for artifact in artifacts {
@@ -121,6 +123,12 @@ fn artifact_sweep_returns_outermost_matches_and_sizes_only_their_contents() {
     )
     .unwrap();
     fs::create_dir_all(root.join("projects/unrelated/vendor")).unwrap();
+    fs::create_dir_all(root.join("projects/unrelated/managed-build-cache")).unwrap();
+    fs::write(
+        root.join("projects/unrelated/managed-build-cache/payload"),
+        vec![42; 8192],
+    )
+    .unwrap();
     fs::write(
         root.join("projects/unrelated/vendor/payload"),
         vec![42; 8192],
@@ -301,7 +309,7 @@ fn matches_only_macos_user_library_cloud_provider_roots() {
 
 #[cfg(target_os = "macos")]
 #[test]
-fn unshared_mode_excludes_cloned_extents() {
+fn apfs_metrics_separate_exclusive_blocks_and_clone_references() {
     let fixture = Fixture::new();
     let original = fixture.0.join("original");
     let clone = fixture.0.join("clone");
@@ -326,7 +334,17 @@ fn unshared_mode_excludes_cloned_extents() {
     assert_eq!(result.errors, 0);
     assert_eq!(
         result.total_size,
-        allocated_size(&fs::metadata(independent).unwrap())
+        allocated_size(&fs::metadata(&independent).unwrap())
     );
-    assert!(report(&fixture.0, &[])["total_size"].as_u64().unwrap() > result.total_size);
+    let shared = report(&fixture.0, &["--shared"]);
+    assert_eq!(shared["errors"], 0);
+    assert_eq!(shared["metric"], "shared");
+    let clone_blocks = allocated_size(&fs::metadata(original).unwrap())
+        + allocated_size(&fs::metadata(clone).unwrap());
+    assert!(clone_blocks > 0);
+    assert_eq!(shared["total_size"], clone_blocks);
+    assert_eq!(
+        report(&fixture.0, &[])["total_size"],
+        result.total_size + clone_blocks
+    );
 }

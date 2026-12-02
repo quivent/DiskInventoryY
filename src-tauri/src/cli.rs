@@ -1,4 +1,4 @@
-//! DiskInventoryY CLI - High-performance disk space analyzer
+//! Disk Atlas CLI - High-performance disk space analyzer
 //!
 //! Usage: diy <command> [PATH] [OPTIONS]
 //!
@@ -89,6 +89,10 @@ enum Commands {
         #[arg(long)]
         unshared: bool,
 
+        /// Measure shared APFS block references
+        #[arg(long, conflicts_with = "unshared")]
+        shared: bool,
+
         /// Traverse cloud-provider folders discovered in this scan
         #[arg(long)]
         include_cloud: bool,
@@ -128,6 +132,10 @@ enum Commands {
         /// Measure unshared APFS blocks
         #[arg(long)]
         unshared: bool,
+
+        /// Measure shared APFS block references
+        #[arg(long, conflicts_with = "unshared")]
+        shared: bool,
 
         /// Traverse cloud-provider folders discovered in this scan
         #[arg(long)]
@@ -323,7 +331,7 @@ fn run_interactive_tree(path: PathBuf, max_depth: u32) -> io::Result<()> {
         // Header
         println!(
             "{}",
-            "DiskInventoryY - Interactive Tree Navigation".cyan().bold()
+            "Disk Atlas - Interactive Tree Navigation".cyan().bold()
         );
         println!(
             "{}",
@@ -499,7 +507,7 @@ fn run_watch_mode(path: PathBuf, interval: u64) -> io::Result<()> {
 
     let path = scan_root(&path)?;
     println!();
-    println!("{}", "=== DiskInventoryY Watch Mode ===".cyan().bold());
+    println!("{}", "=== Disk Atlas Watch Mode ===".cyan().bold());
     println!(
         "  {} {}",
         "Watching:".white().bold(),
@@ -717,6 +725,7 @@ fn run_scan(path: PathBuf, options: ScanOptions) -> io::Result<bool> {
         let metric = match result.metric {
             SizeMetric::Allocated => "allocated",
             SizeMetric::Unshared => "unshared",
+            SizeMetric::Shared => "shared APFS",
         };
         writeln!(
             output,
@@ -763,11 +772,11 @@ fn finish_scan(path: PathBuf, options: ScanOptions) {
     }
 }
 
-fn metric(unshared: bool) -> SizeMetric {
-    if unshared {
-        SizeMetric::Unshared
+fn metric(unshared: bool, shared: bool) -> SizeMetric {
+    if shared {
+        SizeMetric::Shared
     } else {
-        SizeMetric::Allocated
+        SizeMetric::from_legacy_unshared(unshared)
     }
 }
 
@@ -790,6 +799,7 @@ fn main() {
             quiet,
             json,
             unshared,
+            shared,
             include_cloud,
         }) => {
             let min_size = match min_size.as_deref() {
@@ -809,7 +819,7 @@ fn main() {
                     dirs_only,
                     quiet,
                     json,
-                    metric: metric(unshared),
+                    metric: metric(unshared, shared),
                     include_cloud,
                 },
             );
@@ -827,6 +837,7 @@ fn main() {
             depth,
             json,
             unshared,
+            shared,
             include_cloud,
         }) => {
             finish_scan(
@@ -839,7 +850,7 @@ fn main() {
                     dirs_only: false,
                     quiet: false,
                     json,
-                    metric: metric(unshared),
+                    metric: metric(unshared, shared),
                     include_cloud,
                 },
             );

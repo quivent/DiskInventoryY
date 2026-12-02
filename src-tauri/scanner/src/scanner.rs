@@ -322,13 +322,25 @@ impl TopologyNode {
 }
 
 /// Controls how files contribute to the result. Shared APFS extents may appear in
-/// multiple allocated file sizes. Unshared sizing excludes those extents.
-#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+/// multiple allocated file sizes. Shared sizing counts those references, and
+/// unshared sizing counts the blocks exclusive to each file.
+#[derive(Clone, Copy, Debug, Default, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SizeMetric {
     #[default]
     Allocated,
     Unshared,
+    Shared,
+}
+
+impl SizeMetric {
+    pub fn from_legacy_unshared(unshared: bool) -> Self {
+        if unshared {
+            Self::Unshared
+        } else {
+            Self::Allocated
+        }
+    }
 }
 
 /// Scan configuration
@@ -482,10 +494,14 @@ impl DiskScanner {
     ) -> io::Result<ScanResult> {
         let start = Instant::now();
         let root = scan_root(&root)?;
-        if matches!(self.config.metric, SizeMetric::Unshared) && !is_apfs(&root)? {
+        if matches!(
+            self.config.metric,
+            SizeMetric::Unshared | SizeMetric::Shared
+        ) && !is_apfs(&root)?
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Unshared sizing requires APFS",
+                "Shared and unshared sizing require APFS",
             ));
         }
         fs::read_dir(&root)?;
@@ -594,10 +610,16 @@ impl ScanState<'_> {
     fn measure_size(&self, path: &Path, allocated: u64) -> u64 {
         match self.config.metric {
             SizeMetric::Allocated => allocated,
-            SizeMetric::Unshared => unshared_size(path, allocated).unwrap_or_else(|| {
-                self.progress.errors.fetch_add(1, Ordering::Relaxed);
-                0
-            }),
+            SizeMetric::Unshared | SizeMetric::Shared => match unshared_size(path, allocated) {
+                Some(unshared) if matches!(self.config.metric, SizeMetric::Shared) => {
+                    allocated.saturating_sub(unshared)
+                }
+                Some(unshared) => unshared,
+                None => {
+                    self.progress.errors.fetch_add(1, Ordering::Relaxed);
+                    0
+                }
+            },
         }
     }
 
@@ -751,6 +773,9 @@ pub fn is_artifact_dir(path: &Path) -> bool {
         Some("mod") => path.ends_with("go/pkg/mod"),
         Some("registry" | "git") => {
             path.ends_with(".cargo/registry") || path.ends_with(".cargo/git")
+        }
+        Some("managed-build-cache" | "tauri-build-cache") => {
+            path.ends_with(".cargo/managed-build-cache") || path.ends_with(".cargo/tauri-build-cache")
         }
         Some("cache") => path.ends_with(".yarn/cache") || path.ends_with(".angular/cache"),
         Some("_cacache") => path.ends_with(".npm/_cacache"),
@@ -914,9 +939,10 @@ fn scan_directory(
                 node.pending_hard_links = true;
                 continue;
             }
-            let size = match state.config.metric {
-                SizeMetric::Allocated => allocated,
-                SizeMetric::Unshared => state.measure_size(&entry.path(), allocated),
+            let size = if matches!(state.config.metric, SizeMetric::Allocated) {
+                allocated
+            } else {
+                state.measure_size(&entry.path(), allocated)
             };
             file_count += 1;
             file_bytes += size;

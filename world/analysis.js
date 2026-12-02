@@ -7,7 +7,8 @@ const artifactNames = new Set([
 ]);
 
 const artifactSuffixes = [
-  '/go/pkg/mod', '/.cargo/registry', '/.cargo/git', '/.yarn/cache', '/.angular/cache',
+  '/go/pkg/mod', '/.cargo/registry', '/.cargo/git', '/.cargo/managed-build-cache',
+  '/.cargo/tauri-build-cache', '/.yarn/cache', '/.angular/cache',
   '/.npm/_cacache', '/Library/Caches/pip', '/Library/Caches/uv', '/.cache/pip',
   '/.cache/uv', '/Library/pnpm/store', '/.local/share/pnpm/store',
   '/Library/Caches/com.apple.dt.Xcode',

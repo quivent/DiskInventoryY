@@ -41,7 +41,7 @@ test('scope search ranks full paths and counts each matched branch once', () => 
 });
 
 test('artifact search uses native names, context, marker files and outermost matches', () => {
-  const root = report('/Users/jay/.cargo', 150, [
+  const root = report('/Users/jay/.cargo', 160, [
     ['registry', 40, true],
     ['registry/node_modules', 35, true],
     ['Project/vendor', 30, true],
@@ -53,6 +53,9 @@ test('artifact search uses native names, context, marker files and outermost mat
     ['Assets/vendor', 15, true],
     ['Assets/target', 9],
     ['Assets/cmake-build-release', 5, true],
+    ['managed-build-cache', 4, true],
+    ['tauri-build-cache', 3, true],
+    ['Assets/managed-build-cache', 2, true],
   ]);
   const {entries, size, share} = analyzeFolder([root], {artifactsOnly: true});
   assert.deepEqual(entries.map(entry => entry.path), [
@@ -60,9 +63,11 @@ test('artifact search uses native names, context, marker files and outermost mat
     '/Users/jay/.cargo/Project/vendor',
     '/Users/jay/.cargo/Python/venv',
     '/Users/jay/.cargo/Assets/cmake-build-release',
+    '/Users/jay/.cargo/managed-build-cache',
+    '/Users/jay/.cargo/tauri-build-cache',
   ]);
-  assert.equal(size, 100);
-  assert.equal(share, 100 / 150);
+  assert.equal(size, 107);
+  assert.equal(share, 107 / 160);
   assert.equal(analyzeFolder([root], {artifactsOnly: true, query: 'node_modules'}).size, 0);
   assert.equal(analyzeFolder([root], {artifactsOnly: true, query: 'project'}).size, 30);
   const scoped = analyzeFolder(entries[0].chain, {artifactsOnly: true});
