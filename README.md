@@ -8,7 +8,7 @@
                                                |__/       
 ```
 
-**DiskInventoryY**
+**Disk Atlas**
 
 *A disk space analyzer for macOS with live results and APFS-aware measurements.*
 
@@ -32,7 +32,7 @@
 
 ## 🎯 Overview
 
-DiskInventoryY shows free space at launch. Choose **Scan Disk** or **Choose Folder…** to start. The treemap and results update as directories finish, and **Stop Scan** leaves the partial results available to inspect. Open a folder to see its contents, use **Back** to return, or use **⌘F** to filter the current results.
+Disk Atlas shows free space at launch. Choose **Scan Disk** or **Choose Folder…** to start. The treemap and results update as directories finish, and **Stop Scan** leaves the partial results available to inspect. Open a folder to see its contents, use **Back** to return, or use **⌘F** to filter the current results.
 
 ### Reading the measurements
 
@@ -40,6 +40,7 @@ DiskInventoryY shows free space at launch. Choose **Scan Disk** or **Choose Fold
 |---|---|
 | **Allocated** | File blocks reported by the filesystem. Sparse files contribute their allocated blocks. Each hard-linked file is counted once, under its first path in sorted order within the scan. APFS clones can contribute the same blocks to more than one entry. |
 | **APFS unshared** | File blocks that APFS reports as exclusive to each file. Shared blocks are excluded. If you delete several files together, the last reference to a shared block can free additional space. |
+| **APFS shared** | Each file’s allocated bytes minus its exclusive bytes. Clone references can count the same blocks multiple times. Use `--shared` with `diy scan` or `diy top`. |
 | **Free** | Available capacity reported by the selected filesystem. |
 
 On macOS, the disk scan starts at the writable Data volume. Folder scans stay on the selected filesystem. The app and CLI report inaccessible items, measurement errors, and mount boundaries. Ancestor scans skip iCloud Drive and other File Provider roots in user Libraries by default because enumerating remote entries can take much longer than reading local metadata. The results report the skipped folders. Select one directly or use **Include cloud folders** in the app or `--include-cloud` with `diy scan` and `diy top` to include them.
@@ -47,6 +48,10 @@ On macOS, the disk scan starts at the writable Data volume. Folder scans stay on
 Choose **Artifacts only** to find and size development folders across the selected location. Matches include `node_modules`, Python caches and virtual environments, conventional Go dependency stores and build caches, Cargo caches, `target` and `targets`, and Xcode Derived Data. An outermost match covers its entire subtree. Results show paths so you can distinguish folders with the same name.
 
 Use **Reveal** to locate a result in Finder or open its **⋯** actions to copy the path. In **Artifacts only**, eligible local folders in your home directory can be moved to the macOS Trash after confirmation. The view rescans after the move, and you can restore the folder from Finder’s Trash.
+
+**Manage Space** shows measured free space on the Data volume, swap allocation in its shared APFS container, and one-hour and 24-hour changes when enough receipts exist. It shows the watcher’s threshold and retained build locations, and separates estimated cache allocation from the observed change in free space. **Preview cleanup** checks the existing watcher’s policy without removing anything. **Scan build artifacts** includes the managed Cargo and Tauri cache roots. Their cleanup stays with the watcher, which checks for active builds.
+
+Use **Scan largest folders** to start at the largest folders on the Data volume and drill into them. **Find recent writers** lists up to 20 files of at least 16 MiB that are currently open for writing by your account and were modified in the last five minutes. It shows each path, process, and current allocation. Use **Reveal** to locate the file in Finder.
 
 ## 📦 Build and run
 
@@ -65,7 +70,7 @@ To package a local macOS app, run this from the checkout.
 npm run tauri build -- --bundles app
 ```
 
-The local app bundle is `src-tauri/target/release/bundle/macos/DiskInventoryY.app`. For protected folders, use **Disk Access…** to open System Settings, enable Full Disk Access for DiskInventoryY, then reopen the app. Terminal needs its own access for CLI scans.
+The local app bundle is `src-tauri/target/release/bundle/macos/Disk Atlas.app`. For protected folders, use **Disk Access…** to open System Settings, enable Full Disk Access for Disk Atlas, then reopen the app. Terminal needs its own access for CLI scans.
 
 ### Command line
 

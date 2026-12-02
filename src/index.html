@@ -4,13 +4,13 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="light dark" />
-    <title>DiskInventoryY</title>
+    <title>Disk Atlas</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
     <div id="app">
       <header class="toolbar">
-        <h1>DiskInventoryY</h1>
+        <h1>Disk Atlas</h1>
         <div class="scan-actions">
           <label class="sr-only" for="scan-scope">Scan scope</label>
           <select id="scan-scope">
@@ -37,6 +37,7 @@
             </div>
           </div>
           <label class="cloud-option" title="Include iCloud Drive and other File Provider folders"><input id="include-cloud" type="checkbox" /> Cloud folders</label>
+          <button id="manage-space" type="button">Manage Space…</button>
           <button id="access-btn" type="button">Disk Access…</button>
         </section>
 
@@ -52,9 +53,10 @@
               <span><i></i>10 GiB+</span>
             </div>
             <label class="sr-only" for="metric">Size measurement</label>
-            <select id="metric" title="Allocated may include shared blocks. APFS unshared measures blocks exclusive to each file.">
+            <select id="metric" title="Allocated includes each file’s shared blocks. APFS unshared shows exclusive blocks. APFS shared shows shared references, which can repeat across clones.">
               <option value="allocated">Allocated</option>
               <option value="unshared">APFS unshared</option>
+              <option value="shared">APFS shared</option>
             </select>
             <button id="rescan-btn" type="button" disabled>Rescan</button>
           </div>
@@ -91,6 +93,24 @@
       <span id="tooltip-path"></span>
     </div>
 
+    <dialog id="space-management" aria-labelledby="management-title">
+      <form method="dialog" class="manage-heading"><h2 id="management-title">Manage disk space</h2><button autofocus>Done</button></form>
+      <p id="management-capacity"></p>
+      <p id="management-trend" hidden></p>
+      <p id="management-swap" hidden></p>
+      <p id="management-schedule"></p>
+      <div class="manage-actions">
+        <button id="management-scan-disk" type="button">Scan largest folders</button>
+        <button id="management-scan" type="button">Scan build artifacts</button>
+        <button id="management-writers" type="button">Find recent writers</button>
+        <button id="management-preview" type="button">Preview cleanup</button>
+        <button id="management-run" type="button">Run cleanup…</button>
+      </div>
+      <p id="management-message" role="status" aria-live="polite"></p>
+      <div id="management-preview-result"></div>
+      <div id="management-writer-results"></div>
+      <section id="management-receipts" aria-label="Measured cleanup history"></section>
+    </dialog>
     <dialog id="item-actions" aria-labelledby="item-title">
       <form method="dialog">
         <h2 id="item-title">Item actions</h2>
@@ -100,13 +120,14 @@
           <button value="reveal">Reveal</button>
           <button value="copy">Copy Path</button>
           <button value="trash" class="danger" id="trash-btn" hidden>Move to Trash…</button>
+          <button value="delete" class="danger" id="delete-btn" hidden>Delete Permanently…</button>
         </div>
       </form>
     </dialog>
     <dialog id="scan-access" aria-labelledby="access-title">
       <form method="dialog">
         <h2 id="access-title">Full Disk Access</h2>
-        <p>For a complete disk scan, enable DiskInventoryY in System Settings, then reopen the app.</p>
+        <p>For a complete disk scan, enable <span id="disk-access-app">Disk Atlas</span> in System Settings, then reopen the app.</p>
         <div class="dialog-buttons">
           <button value="cancel" autofocus>Done</button>
           <button value="settings" class="primary">Open System Settings</button>

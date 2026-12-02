@@ -1,7 +1,7 @@
 {
   "name": "disk-inventory-y",
   "version": "0.2.0",
-  "description": "DiskInventoryY - High-performance disk space analyzer for macOS",
+  "description": "Disk Atlas - High-performance disk space analyzer for macOS",
   "private": true,
   "type": "module",
   "scripts": {

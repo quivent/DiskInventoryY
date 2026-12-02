@@ -274,3 +274,17 @@ dialog p { color: var(--muted); line-height: 1.45; }
 .dialog-path { overflow-wrap: anywhere; }
 .dialog-buttons { justify-content: flex-end; margin-top: 16px; }
 .cloud-option { display: flex; align-items: center; gap: 4px; white-space: nowrap; color: var(--muted); font-size: 12px; }
+
+#space-management { width: min(620px, 90vw); max-width: 90vw; max-height: 80vh; }
+.manage-heading, .manage-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; }
+.manage-heading { justify-content: space-between; margin-bottom: 10px; }
+.manage-heading h2 { margin: 0; }
+.manage-actions { margin: 12px 0; }
+#management-capacity { margin-bottom: 4px; font-weight: 650; color: var(--text); }
+#management-capacity.below-threshold { color: var(--danger); }
+#management-trend { margin-top: 0; font-variant-numeric: tabular-nums; }
+#management-writer-results li + li { margin-top: 9px; }
+#management-writer-results button { margin-top: 3px; }
+#management-receipts section { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--line); }
+#management-receipts h3 { margin: 3px 0; font-size: 13px; }
+#space-management ul { padding-left: 20px; overflow-wrap: anywhere; }

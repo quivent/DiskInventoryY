@@ -1,10 +1,13 @@
+import { getName } from "@tauri-apps/api/app";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
+import { bindSpaceManagement } from "./space-management";
 import { createTreemap } from "./treemap";
 
 type Scope = "all" | "artifacts";
-type Metric = "allocated" | "unshared";
+type Metric = "allocated" | "unshared" | "shared";
+const metricLabels: Record<Metric, string> = {allocated: "allocated", unshared: "APFS unshared", shared: "APFS shared"};
 
 interface Entry {
   path: string;
@@ -103,6 +106,7 @@ const ui = {
   itemTitle: element("item-title"),
   itemPath: element("item-path"),
   trash: element<HTMLButtonElement>("trash-btn"),
+  delete: element<HTMLButtonElement>("delete-btn"),
 };
 
 function setting(key: string): string | null {
@@ -117,7 +121,8 @@ const scopePreference = "scan-scope";
 const metricPreference = "size-metric";
 const preferredScope = setting(scopePreference) === "artifacts" ? "artifacts" : "all";
 ui.scope.value = preferredScope;
-ui.metric.value = setting(metricPreference) === "unshared" ? "unshared" : "allocated";
+const savedMetric = setting(metricPreference);
+ui.metric.value = savedMetric === "unshared" || savedMetric === "shared" ? savedMetric : "allocated";
 
 let view: View | undefined;
 let history: View[] = [];
@@ -206,7 +211,7 @@ async function updateCapacity(path: string) {
 
 function renderControls() {
   const busy = scanning || choosing || trashing;
-  for (const control of [ui.scope, ui.choose, ui.disk, ui.metric, ui.cloud]) control.disabled = busy;
+  for (const control of [ui.scope, ui.choose, ui.disk, ui.metric, ui.cloud, element<HTMLButtonElement>("manage-space")]) control.disabled = busy;
   ui.rescan.disabled = busy || !view;
   ui.back.disabled = busy || history.length === 0;
   ui.disk.hidden = scanning;
@@ -353,11 +358,14 @@ async function showItemActions(item: Item) {
   ui.itemTitle.textContent = item.name;
   ui.itemPath.textContent = displayPath(item.path);
   ui.trash.hidden = true;
+  ui.delete.hidden = true;
   ui.itemDialog.returnValue = "";
   ui.itemDialog.showModal();
-  if (view?.scope !== "artifacts" || scanning) return;
-  const eligible = await invoke<boolean>("can_trash_artifact", { path: item.path }).catch(() => false);
-  if (ui.itemDialog.open && itemInDialog === item) ui.trash.hidden = !eligible;
+  if (scanning) return;
+  const action = view?.scope === "artifacts" ? "can_trash_artifact" : "can_delete_chrome_clones";
+  const button = action === "can_trash_artifact" ? ui.trash : ui.delete;
+  const eligible = await invoke<boolean>(action, { path: item.path }).catch(() => false);
+  if (ui.itemDialog.open && itemInDialog === item) button.hidden = !eligible;
 }
 
 async function handleItemAction() {
@@ -373,16 +381,26 @@ async function handleItemAction() {
     }
   } else if (ui.itemDialog.returnValue === "reveal") {
     await revealItem(item);
-  } else if (ui.itemDialog.returnValue === "trash" && !scanning && view?.scope === "artifacts") {
+  } else if (!scanning && view) {
+    const trash = ui.itemDialog.returnValue === "trash" && view.scope === "artifacts";
+    const permanent = ui.itemDialog.returnValue === "delete" && view.scope === "all";
+    if (!trash && !permanent) return;
     trashing = true;
     renderControls();
     try {
-      if (await invoke<boolean>("trash_artifact", { path: item.path })) {
+      const command = permanent ? "delete_chrome_clones" : "trash_artifact";
+      const measure = () => invoke<[number, number, number]>("get_disk_info", { path: view?.path ?? diskRoot }).catch(() => null);
+      const before = await measure();
+      if (await invoke<boolean>(command, { path: item.path })) {
+        const after = await measure();
         // The rescan refreshes coverage and hard-link ownership.
         trashing = false;
         history = [];
         await scanDirectory(view.path, view.scope);
-        ui.output.textContent = `Moved ${item.name} to Trash · ${view.status}`;
+        const result = permanent ? `Deleted ${item.name}` : `Moved ${item.name} to Trash`;
+        const change = before && after ? after[2] - before[2] : null;
+        const observed = change === null ? "" : ` · Volume free space ${change < 0 ? "−" : "+"}${formatSize(Math.abs(change))}`;
+        ui.output.textContent = `${result}${observed} · ${view.status}`;
       }
     } catch (error) {
       ui.output.textContent = String(error);
@@ -443,15 +461,16 @@ async function scanDirectory(path: string, scope = selectedScope()) {
     if (scope === "all") {
       const listing = await invoke<Entry[]>("list_dir", { path, includeCloud });
       view.items = listing.map(item => ({
-        ...item, size: metric === "unshared" && !item.is_directory ? 0 : item.size,
-        pending: item.is_directory || metric === "unshared",
+        ...item, size: metric !== "allocated" && !item.is_directory ? 0 : item.size,
+        pending: item.is_directory || metric !== "allocated",
       })).sort(bySize);
       for (const item of view.items) streaming.set(item.path, item);
       renderResults();
     }
 
     const request = invoke<ScanResult>("scan_streaming", {
-      path, unshared: metric === "unshared", includeCloud, artifactsOnly: scope === "artifacts", scanId: id,
+      path, unshared: metric === "unshared", ...(metric === "shared" ? {metric} : {}),
+      includeCloud, artifactsOnly: scope === "artifacts", scanId: id,
     });
     ui.stop.disabled = false;
     const result = await request;
@@ -459,7 +478,7 @@ async function scanDirectory(path: string, scope = selectedScope()) {
     view.items = result.root.children.map(topologyItem).sort(bySize);
     const status = [
       result.cancelled ? "Stopped · partial results" : scope === "artifacts" ? "Artifact scan complete" : "Scan complete",
-      `${formatSize(result.total_size)} ${metric}`,
+      `${formatSize(result.total_size)} ${metricLabels[metric]}`,
       `${result.scan_time_secs.toFixed(1)}s`,
     ];
     if (result.errors) status.push(`${number.format(result.errors)} read or measurement errors`);
@@ -580,6 +599,7 @@ ui.itemDialog.addEventListener("close", () => void handleItemAction());
 element("access-btn").onclick = () => {
   ui.accessDialog.returnValue = "";
   ui.accessDialog.showModal();
+  void getName().then(name => { element("disk-access-app").textContent = name; }).catch(() => {});
 };
 ui.accessDialog.addEventListener("close", async () => {
   if (ui.accessDialog.returnValue !== "settings") return;
@@ -588,7 +608,7 @@ ui.accessDialog.addEventListener("close", async () => {
 });
 
 document.addEventListener("keydown", event => {
-  if (ui.accessDialog.open || ui.itemDialog.open) return;
+  if (document.querySelector("dialog[open]")) return;
   if (event.metaKey && event.key.toLowerCase() === "f") {
     event.preventDefault();
     ui.filter.focus();
@@ -604,5 +624,16 @@ document.addEventListener("keydown", event => {
   }
 });
 
+bindSpaceManagement(formatSize, scope => {
+  ui.scope.value = scope;
+  saveSetting(scopePreference, scope);
+  resetViewAndScan("/");
+}, () => void updateCapacity(view?.path ?? "/"));
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) void updateCapacity(view?.path ?? "/");
+});
+window.setInterval(() => {
+  if (!document.hidden) void updateCapacity(view?.path ?? "/");
+}, 30_000);
 renderView();
 void updateCapacity("/");
